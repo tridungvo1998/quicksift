@@ -1031,6 +1031,7 @@ def verify(root: Path) -> None:
     verify_animation_contracts(root)
     verify_pane_frost_and_overlay_contracts(root)
     verify_pane_scroll_paint_contracts(root)
+    verify_sidebar_lag_contracts(root)
     verify_first_pane_paint_contracts(root)
     verify_worker_lifetime_contracts(root)
     verify_diagnostic_retention_contracts(root)
@@ -1229,7 +1230,7 @@ def verify_polish_contracts(root: Path) -> None:
                   "raw_preview_checks.cpp", "search_query_checks.cpp", "jpeg_xmp_checks.cpp",
                   "sidecar_write_checks.cpp", "lifecycle_checks.cpp", "view_load_checks.cpp",
                   "filmstrip_checks.cpp", "xmp_interop_checks.cpp", "keyboard_shortcut_checks.cpp",
-                  "pane_scroll_checks.cpp"):
+                  "pane_scroll_checks.cpp", "sidebar_paint_checks.cpp"):
         if not (root / "scripts" / "checks" / check).exists():
             fail(f"portable check program is missing: scripts/checks/{check}")
 
@@ -1455,6 +1456,88 @@ def verify_pane_scroll_paint_contracts(root: Path) -> None:
     for event in ("hover-enter", "armed", "timer-fired", "shown", "hidden", "marked-truncated", "show-skipped"):
         if f'L"{event}"' not in gdi and f'L"{event}"' not in read(root, "src/ui/framework/macos_ui_framework.cpp"):
             fail(f"overflow tooltip trace event is missing: {event}")
+
+
+SIDEBAR_PAINT_IO_TOKENS = ("CreateFileW", "CreateFile(", "_wfopen", "fopen(", "std::ifstream", "std::ofstream",
+    "std::fstream", "fs::exists", "fs::status", "fs::file_size", "fs::directory_iterator",
+    "fs::recursive_directory_iterator", "fs::last_write_time", "GetFileAttributes", "FindFirstFile",
+    "ReadFile(", "sqlite3_", "persistentCache_", "PersistentCache")
+SIDEBAR_PAINT_RESOURCE_TOKENS = ("CreateCompatibleBitmap", "CreateCompatibleDC", "CreateDIBSection", "CreateBitmap(")
+
+
+def verify_sidebar_lag_contracts(root: Path) -> None:
+    """0.9.6.0 sidebar lag fix: wheel scroll is frame-gated and repaints only the
+    viewport + gutter and the shown children (no tabs, no z-order, no full-pane
+    synchronous compose per wheel message); the backdrop base layer is cached; no
+    per-paint GDI surface creation and no file / database I/O in sidebar paint paths."""
+    pane = read(root, "src/ui/main_window_controls_layout_and_painting.cpp")
+    gdi = read(root, "src/ui/framework/macos_ui_framework_gdi.cpp")
+    scroll = strip_cpp(function_body(pane, "bool QuickSiftApplicationImpl::ScrollPaneBy("))
+    if "RequestPaneScrollFrame()" not in scroll:
+        fail("ScrollPaneBy must hand the move + compose to the frame gate (RequestPaneScrollFrame)")
+    for token in ("RedrawActiveFlyoutContents(", "UpdateWindow(", "RepositionPaneScroll(", "RedrawWindow("):
+        if token in scroll:
+            fail(f"ScrollPaneBy must not repaint/move per wheel message: {token}")
+    request = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::RequestPaneScrollFrame("))
+    for token in ("pane::GateScrollApply(", "ID_TIMER_PANE_SCROLL_FRAME", "kPaneScrollFrameMs", "ApplyPaneScrollFrame()"):
+        if token not in request:
+            fail(f"RequestPaneScrollFrame is missing: {token}")
+    if "OnPaneScrollFrameTimer()" not in strip_cpp(read(root, "src/ui/navigation_input_and_session.cpp")):
+        fail("OnTimer must flush the trailing pane scroll frame")
+    if "KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)" not in read(root, "src/ui/main_window_chrome_and_messages.cpp"):
+        fail("shutdown must kill ID_TIMER_PANE_SCROLL_FRAME")
+    compose = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::ComposePaneAfterScroll("))
+    if "pane::ScrollRepaintRect(" not in compose:
+        fail("ComposePaneAfterScroll must invalidate only the viewport + scrollbar gutter")
+    for token in ("flyoutTabs_", "SetWindowPos(", "RedrawActiveFlyoutContents(", "RaiseLeftPaneContentAboveBackdrop("):
+        if token in compose:
+            fail(f"a pane scroll must not repaint tabs or change z-order: {token}")
+    reposition = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::RepositionPaneScroll("))
+    if "pane::PaintConfinedToViewport(" not in reposition:
+        fail("RepositionPaneScroll must not invalidate the main window under viewport-confined children")
+    frame = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::LayoutLeftPaneAnimationFrame("))
+    if not re.search(r"leftPaneContentVisible_\s*&&\s*restacked", frame):
+        fail("the animation tick must re-raise content / repaint tabs only when the backdrop restacked")
+    for signature in ("void QuickSiftApplicationImpl::DrawFlyoutBackdrop(",
+                      "void QuickSiftApplicationImpl::PaintFlyoutBackdropBase("):
+        body = strip_cpp(function_body(pane, signature))
+        for token in SIDEBAR_PAINT_RESOURCE_TOKENS:
+            if token in body:
+                fail(f"no per-paint GDI surface creation in {signature.split('::')[1]}: {token}")
+    backdrop = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::DrawFlyoutBackdrop("))
+    for token in ("paneBackdropBase_.Begin(", "paneBackdropKey_", "GetClipBox("):
+        if token not in backdrop:
+            fail(f"DrawFlyoutBackdrop must reuse the cached base layer and blit the dirty clip box: {token}")
+    buffered = strip_cpp(function_body(gdi, "void MacOsUiFramework::PaintBuffered("))
+    if "paintSurface_.Begin(" not in buffered or \
+            buffered.find("paintSurface_.Begin(") > buffered.find("CreateCompatibleDC("):
+        fail("PaintBuffered must paint into the reused OffscreenSurface first (one-shot buffer only as fallback)")
+    paint_paths = [(pane, "LRESULT QuickSiftApplicationImpl::OnDrawItem("),
+                   (pane, "void QuickSiftApplicationImpl::DrawFlyoutBackdrop("),
+                   (pane, "void QuickSiftApplicationImpl::PaintFlyoutBackdropBase("),
+                   (pane, "void QuickSiftApplicationImpl::DrawFlyoutTab("),
+                   (pane, "void QuickSiftApplicationImpl::PaintLibraryList("),
+                   (pane, "void QuickSiftApplicationImpl::PaintLeftPaneFrostBehind("),
+                   (gdi, "void MacOsUiFramework::PaintSidebarTab("),
+                   (gdi, "void MacOsUiFramework::PaintPaneFrost("),
+                   (gdi, "void MacOsUiFramework::PaintBuffered("),
+                   (gdi, "void MacOsUiFramework::PaintItemBuffered(")]
+    for text, signature in paint_paths:
+        body = strip_cpp(function_body(text, signature))
+        for token in SIDEBAR_PAINT_IO_TOKENS:
+            if token in body:
+                fail(f"no file or database I/O in the sidebar paint path {signature.split('::')[1]}: {token}")
+    on_draw = strip_cpp(function_body(pane, "LRESULT QuickSiftApplicationImpl::OnDrawItem("))
+    if "fs::path(" in on_draw or "libraryItemScratch_" not in on_draw:
+        fail("the library item paint must reuse its item model and precomputed names (no per-item allocation)")
+    frost = read(root, "src/ui/framework/ui_frost.cpp")
+    if "std::lround" in strip_cpp(frost) or "ToChannelByte(" not in frost:
+        fail("frost::Build must round through ToChannelByte (no libm call per channel)")
+    if "OffscreenSurface" not in read(root, "src/ui/framework/ui_offscreen_surface.h") or \
+            "src/ui/framework/ui_offscreen_surface.h" not in read(root, "CMakeLists.txt"):
+        fail("ui_offscreen_surface.h must exist and be listed in CMakeLists.txt")
+    if not (root / "scripts/checks/sidebar_paint_checks.cpp").exists():
+        fail("portable check program is missing: scripts/checks/sidebar_paint_checks.cpp")
 
 
 def verify_first_pane_paint_contracts(root: Path) -> None:

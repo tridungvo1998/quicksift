@@ -48,6 +48,8 @@ struct ThemePalette {
     COLORREF accentText = RGB(255, 255, 255);
     COLORREF menuSelectedText = CLR_INVALID; // CLR_INVALID: use `text`
     bool highContrast = false;
+    // Field-wise (cache keys such as the left-pane backdrop base layer).
+    bool operator==(const ThemePalette&) const = default;
 };
 
 // Built-in palette (no accessibility or system-accent adjustments).

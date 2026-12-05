@@ -39,6 +39,13 @@ inline constexpr float kLeftPaneContentRevealBlend = 0.82f;
 // While closing, hide children once the backdrop has clearly started shrinking so
 // they never overhang the closing chrome; hysteresis vs reveal avoids thrash.
 inline constexpr float kLeftPaneContentHideBlend = 0.68f;
+// Left-pane wheel scrolling applies child moves + one compose at most once per
+// frame (core::pane::GateScrollApply); wheel messages in between move the offset only.
+inline constexpr unsigned kPaneScrollFrameMs = tokens::kAnimationFrameMs;
+// Extra pixels (DIP) around the scroll repaint rect for the thumb's AA fringe.
+inline constexpr int kPaneScrollRepaintMarginDip = 1;
+// A slow scroll frame (>= pane_timing::kSlowPaneMs) is logged at most this often.
+inline constexpr int kPaneScrollSlowLogIntervalMs = 1000;
 // Legacy alias kept so older comments/docs still resolve; equals hit-strip width.
 inline constexpr int kAutoHideRailWidthDip = kLeftPaneHitStripDip;
 

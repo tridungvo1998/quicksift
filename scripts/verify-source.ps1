@@ -998,7 +998,7 @@ foreach ($Check in @('animation_checks', 'batch_match_checks', 'design_tokens_ch
         'overlay_and_frost_checks', 'priority_policy_checks', 'ratings_exchange_checks', 'raw_preview_checks',
         'search_query_checks', 'thumbnail_layout_checks', 'ui_state_checks', 'write_lane_checks',
         'sidecar_write_checks', 'lifecycle_checks', 'view_load_checks', 'filmstrip_checks',
-        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks')) {
+        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks', 'sidebar_paint_checks')) {
     [void](Read-SourceText "scripts\checks\$Check.cpp")
 }
 foreach ($Relative in @('src\core\blocking_wait.cpp', 'src\core\blocking_wait.h', 'src\core\presentation_settings.h',
@@ -1088,6 +1088,92 @@ foreach ($PaneEvent in @('pane_open', 'pane_reveal', 'pane_first_paint', 'pane_f
 if (-not (Get-AppInternalText).Contains('core/pane_timing.h')) {
     throw 'The [Pane] timing recorder (core/pane_timing.h) must stay wired in.'
 }
+
+# 0.9.6.0 sidebar lag fix: wheel scroll is frame-gated and repaints only the viewport +
+# gutter and the shown children (no tabs, no z-order, no full-pane synchronous compose
+# per wheel message); the backdrop base layer is cached; no per-paint GDI surface
+# creation and no file / database I/O in sidebar paint paths.
+$SidebarIoTokens = @('CreateFileW', 'CreateFile(', '_wfopen', 'fopen(', 'std::ifstream', 'std::ofstream',
+    'std::fstream', 'fs::exists', 'fs::status', 'fs::file_size', 'fs::directory_iterator',
+    'fs::recursive_directory_iterator', 'fs::last_write_time', 'GetFileAttributes', 'FindFirstFile',
+    'ReadFile(', 'sqlite3_', 'persistentCache_', 'PersistentCache')
+$SidebarResourceTokens = @('CreateCompatibleBitmap', 'CreateCompatibleDC', 'CreateDIBSection', 'CreateBitmap(')
+$ScrollPaneBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::ScrollPaneBy(')
+if (-not $ScrollPaneBody.Contains('RequestPaneScrollFrame()')) {
+    throw 'ScrollPaneBy must hand the move + compose to the frame gate (RequestPaneScrollFrame).'
+}
+foreach ($Token in @('RedrawActiveFlyoutContents(', 'UpdateWindow(', 'RepositionPaneScroll(', 'RedrawWindow(')) {
+    if ($ScrollPaneBody.Contains($Token)) { throw "ScrollPaneBy must not repaint/move per wheel message: $Token" }
+}
+$RequestScrollBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::RequestPaneScrollFrame(')
+foreach ($Token in @('pane::GateScrollApply(', 'ID_TIMER_PANE_SCROLL_FRAME', 'kPaneScrollFrameMs', 'ApplyPaneScrollFrame()')) {
+    if (-not $RequestScrollBody.Contains($Token)) { throw "RequestPaneScrollFrame is missing: $Token" }
+}
+if (-not (Remove-CppComments (Read-SourceText 'src\ui\navigation_input_and_session.cpp')).Contains('OnPaneScrollFrameTimer()')) {
+    throw 'OnTimer must flush the trailing pane scroll frame.'
+}
+if (-not (Read-SourceText 'src\ui\main_window_chrome_and_messages.cpp').Contains('KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)')) {
+    throw 'Shutdown must kill ID_TIMER_PANE_SCROLL_FRAME.'
+}
+$ComposeScrollBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::ComposePaneAfterScroll(')
+if (-not $ComposeScrollBody.Contains('pane::ScrollRepaintRect(')) {
+    throw 'ComposePaneAfterScroll must invalidate only the viewport + scrollbar gutter.'
+}
+foreach ($Token in @('flyoutTabs_', 'SetWindowPos(', 'RedrawActiveFlyoutContents(', 'RaiseLeftPaneContentAboveBackdrop(')) {
+    if ($ComposeScrollBody.Contains($Token)) { throw "A pane scroll must not repaint tabs or change z-order: $Token" }
+}
+if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::RepositionPaneScroll(')).Contains('pane::PaintConfinedToViewport(')) {
+    throw 'RepositionPaneScroll must not invalidate the main window under viewport-confined children.'
+}
+$AnimationFrameBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::LayoutLeftPaneAnimationFrame(')
+if ($AnimationFrameBody -notmatch 'leftPaneContentVisible_\s*&&\s*restacked') {
+    throw 'The animation tick must re-raise content / repaint tabs only when the backdrop restacked.'
+}
+foreach ($Signature in @('void QuickSiftApplicationImpl::DrawFlyoutBackdrop(', 'void QuickSiftApplicationImpl::PaintFlyoutBackdropBase(')) {
+    $Body = Remove-CppComments (Get-FunctionBody $ControlsPaintText $Signature)
+    foreach ($Token in $SidebarResourceTokens) {
+        if ($Body.Contains($Token)) { throw "No per-paint GDI surface creation in ${Signature}: $Token" }
+    }
+}
+$BackdropBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::DrawFlyoutBackdrop(')
+foreach ($Token in @('paneBackdropBase_.Begin(', 'paneBackdropKey_', 'GetClipBox(')) {
+    if (-not $BackdropBody.Contains($Token)) { throw "DrawFlyoutBackdrop must reuse the cached base layer and blit the dirty clip box: $Token" }
+}
+$BufferedBody = Remove-CppComments (Get-FunctionBody $GdiText 'void MacOsUiFramework::PaintBuffered(')
+$SurfaceIndex = $BufferedBody.IndexOf('paintSurface_.Begin(')
+if ($SurfaceIndex -lt 0 -or $SurfaceIndex -gt $BufferedBody.IndexOf('CreateCompatibleDC(')) {
+    throw 'PaintBuffered must paint into the reused OffscreenSurface first (one-shot buffer only as fallback).'
+}
+$SidebarPaintPaths = @(
+    @($ControlsPaintText, 'LRESULT QuickSiftApplicationImpl::OnDrawItem('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::DrawFlyoutBackdrop('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::PaintFlyoutBackdropBase('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::DrawFlyoutTab('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::PaintLibraryList('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::PaintLeftPaneFrostBehind('),
+    @($GdiText, 'void MacOsUiFramework::PaintSidebarTab('),
+    @($GdiText, 'void MacOsUiFramework::PaintPaneFrost('),
+    @($GdiText, 'void MacOsUiFramework::PaintBuffered('),
+    @($GdiText, 'void MacOsUiFramework::PaintItemBuffered('))
+foreach ($PaintPath in $SidebarPaintPaths) {
+    $Body = Remove-CppComments (Get-FunctionBody $PaintPath[0] $PaintPath[1])
+    foreach ($Token in $SidebarIoTokens) {
+        if ($Body.Contains($Token)) { throw "No file or database I/O in the sidebar paint path $($PaintPath[1]): $Token" }
+    }
+}
+$OnDrawItemBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'LRESULT QuickSiftApplicationImpl::OnDrawItem(')
+if ($OnDrawItemBody.Contains('fs::path(') -or -not $OnDrawItemBody.Contains('libraryItemScratch_')) {
+    throw 'The library item paint must reuse its item model and precomputed names (no per-item allocation).'
+}
+$FrostCppText = Read-SourceText 'src\ui\framework\ui_frost.cpp'
+if ((Remove-CppComments $FrostCppText).Contains('std::lround') -or -not $FrostCppText.Contains('ToChannelByte(')) {
+    throw 'frost::Build must round through ToChannelByte (no libm call per channel).'
+}
+if (-not (Read-SourceText 'src\ui\framework\ui_offscreen_surface.h').Contains('OffscreenSurface') -or
+        -not $CMakeText.Contains('src/ui/framework/ui_offscreen_surface.h')) {
+    throw 'ui_offscreen_surface.h must exist and be listed in CMakeLists.txt.'
+}
+[void](Read-SourceText 'scripts\checks\sidebar_paint_checks.cpp')
 
 # 0.9.5.0 round 19: app-owned worker threads (ratings, batch, search, deferred startup)
 # carry a shutdown token, wake the UI only through PostFromWorker, and are all joined by

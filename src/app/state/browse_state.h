@@ -20,6 +20,9 @@ struct BrowseState {
     std::wstring restoredCurrentPath_;
 
     std::vector<std::wstring> libraryPaths_;
+    // Display names (filename of each libraryPaths_ entry), built with the list so
+    // the owner-draw item paint allocates nothing per item.
+    std::vector<std::wstring> libraryNames_;
     std::unordered_map<FormatGroup, bool> formats_;
 
     ViewMode restoredMode_ = ViewMode::Thumbnails;

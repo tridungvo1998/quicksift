@@ -619,8 +619,8 @@ namespace {
         return std::max(kLeftPaneClosedRadiusDip, (raw / 2) * 2);
     }
 
-    void QuickSiftApplicationImpl::PlaceLeftPaneBackdrop(const RECT& pane, bool show) {
-        if (!flyoutBackdrop_) return;
+    bool QuickSiftApplicationImpl::PlaceLeftPaneBackdrop(const RECT& pane, bool show) {
+        if (!flyoutBackdrop_) return false;
         if (!show || IsRectEmpty(&pane)) {
             if (IsWindowVisible(flyoutBackdrop_)) {
                 SetWindowPos(flyoutBackdrop_, nullptr, 0, 0, 0, 0,
@@ -630,7 +630,7 @@ namespace {
             leftPaneBackdropLastW_ = -1;
             leftPaneBackdropLastH_ = -1;
             leftPaneBackdropLastRadiusDip_ = -1;
-            return;
+            return false;
         }
         const int paneW = std::max(0, static_cast<int>(pane.right - pane.left));
         const int paneH = std::max(0, static_cast<int>(pane.bottom - pane.top));
@@ -661,6 +661,8 @@ namespace {
         // One invalidate per place; DrawFlyoutBackdrop double-buffers opaque frost.
         // No RDW_UPDATENOW / RDW_ERASE here — caller composes once per frame.
         RedrawWindow(flyoutBackdrop_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+        // Restacked into its slot or newly shown: content above it must be re-raised.
+        return insertAfter != nullptr || !wasVisible;
     }
 
     void QuickSiftApplicationImpl::RaiseLeftPaneContentAboveBackdrop() {
@@ -761,14 +763,19 @@ namespace {
         return window == userCommentEdit_ || IsLeftPaneSurface(window);
     }
 
-    void QuickSiftApplicationImpl::InvalidateUnderHiddenPaneChild(HWND window) {
+    void QuickSiftApplicationImpl::InvalidateUnderHiddenPaneChild(HWND window, const RECT* painted) {
         // SWP_NOREDRAW hides expose nothing: when the child stood outside the pane
         // backdrop (the overflowing language selector over the status bar/canvas),
         // its pixels stayed behind. Repaint whatever lies under its old rect.
         if (!window || !hwnd_) return;
         RECT rc{};
-        GetWindowRect(window, &rc);
-        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rc), 2);
+        if (painted) {
+            rc = *painted;
+        } else {
+            GetWindowRect(window, &rc);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rc), 2);
+        }
+        if (IsRectEmpty(&rc)) return;
         RECT pane{};
         if (flyoutBackdrop_ && IsWindowVisible(flyoutBackdrop_)) {
             GetWindowRect(flyoutBackdrop_, &pane);
@@ -809,6 +816,12 @@ namespace {
         // ScrolledTop(natural, clamped offset). Moves are batched in a single
         // DeferWindowPos (SWP_NOREDRAW; the caller composes once afterwards).
         namespace pane = quicksift::core::pane;
+        // Positions become current here: any frame-gated scroll apply is satisfied.
+        paneScrollApplyPending_ = false;
+        if (paneScrollFlushArmed_) {
+            if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+            paneScrollFlushArmed_ = false;
+        }
         const auto index = static_cast<std::size_t>(activeFlyout_);
         if (index >= paneScrollOffset_.size()) return;
         const int viewTop = static_cast<int>(paneViewport_.top);
@@ -843,9 +856,21 @@ namespace {
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&current), 2);
             const bool needsMove = pane::NeedsReposition(static_cast<int>(current.left), static_cast<int>(current.top),
                 left, top, shown);
+            // Pixels the child can have drawn at its current position: a child clipped
+            // to (or fully inside) the viewport never painted outside it, and the
+            // viewport lies inside the backdrop, so its old pixels need no parent
+            // repaint. The whole-rect check used to invalidate the main window (title
+            // margin / status bar, RDW_ERASE | RDW_ALLCHILDREN) for every child
+            // straddling a viewport edge on every wheel tick (0.9.6.0 sidebar lag fix).
+            RECT painted = current;
+            if (pane::PaintConfinedToViewport(static_cast<int>(current.top), static_cast<int>(current.bottom),
+                    viewTop, viewBottom, wasClipped)) {
+                const RECT viewport = paneViewport_;
+                if (!IntersectRect(&painted, &current, &viewport)) painted = RECT{};
+            }
             if (visibility == pane::Visibility::Hidden) {
                 if (!shown) continue;
-                if (current.left != left || current.top != top) InvalidateUnderHiddenPaneChild(child); // old pixels
+                if (current.left != left || current.top != top) InvalidateUnderHiddenPaneChild(child, &painted); // old pixels
                 if (GetFocus() != child) {
                     move(child, left, top, SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
                 } else {
@@ -860,7 +885,7 @@ namespace {
                 continue;
             }
             if (needsMove) {
-                if (shown) InvalidateUnderHiddenPaneChild(child);
+                if (shown) InvalidateUnderHiddenPaneChild(child, &painted);
                 move(child, left, top, kMoveFlags);
             }
             if (visibility == pane::Visibility::Partial) {
@@ -912,12 +937,96 @@ namespace {
         }
         paneScrollOffset_[index] = after;
         quicksift::ui::framework::MacOsUiFramework::HideOverflowTip(nullptr);
-        RepositionPaneScroll();
-        if (flyoutBackdrop_) {
-            RedrawWindow(flyoutBackdrop_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN);
-        }
-        RedrawActiveFlyoutContents();
+        // 0.9.6.0 sidebar lag fix: this used to RepositionPaneScroll + a full
+        // RedrawActiveFlyoutContents (z-raise every child and tab, then synchronous
+        // UpdateWindow of the backdrop, every child and all six tabs) on EVERY wheel
+        // message. The offset is stored now; the move + compose is frame-gated.
+        RequestPaneScrollFrame();
         return true;
+    }
+
+    void QuickSiftApplicationImpl::RequestPaneScrollFrame() {
+        namespace pane = quicksift::core::pane;
+        using std::chrono::duration_cast;
+        using std::chrono::milliseconds;
+        const auto now = std::chrono::steady_clock::now();
+        const auto decision = pane::GateScrollApply(
+            duration_cast<milliseconds>(now.time_since_epoch()).count(),
+            duration_cast<milliseconds>(paneScrollLastApply_.time_since_epoch()).count(),
+            paneScrollHasApplied_, static_cast<int>(kPaneScrollFrameMs));
+        if (decision.applyNow || !hwnd_) {
+            ApplyPaneScrollFrame();
+            return;
+        }
+        paneScrollApplyPending_ = true;
+        paneScrollPendingPanel_ = activeFlyout_;
+        if (!paneScrollFlushArmed_ &&
+            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(decision.delayMs), nullptr) != 0) {
+            paneScrollFlushArmed_ = true;
+        }
+        if (!paneScrollFlushArmed_) ApplyPaneScrollFrame(); // no timer: never strand the offset
+    }
+
+    void QuickSiftApplicationImpl::OnPaneScrollFrameTimer() {
+        if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+        paneScrollFlushArmed_ = false;
+        // A tab switch or close since the wheel message relaid the pane out (or is
+        // animating it away): the stored offset is already applied or moot, and
+        // moving the closing section's children would make them jump.
+        const bool current = paneScrollApplyPending_ && activeFlyout_ != FlyoutPanel::None &&
+            activeFlyout_ == paneScrollPendingPanel_ && leftPaneContentVisible_;
+        paneScrollApplyPending_ = false;
+        if (current) ApplyPaneScrollFrame();
+    }
+
+    void QuickSiftApplicationImpl::ApplyPaneScrollFrame() {
+        const auto start = std::chrono::steady_clock::now();
+        paneScrollLastApply_ = start;
+        paneScrollHasApplied_ = true;
+        RepositionPaneScroll(); // clears the pending flag and the trailing timer
+        ComposePaneAfterScroll();
+        const double ms = PaneMsSince(start);
+        // Slow scroll frames are logged (Info) at most once a second.
+        if (ms >= quicksift::core::pane_timing::kSlowPaneMs &&
+            start - paneScrollSlowLoggedAt_ >= std::chrono::milliseconds(kPaneScrollSlowLogIntervalMs)) {
+            paneScrollSlowLoggedAt_ = start;
+            LogPaneTiming(L"pane_scroll_frame", activeFlyout_, false, ms, nullptr);
+        }
+    }
+
+    void QuickSiftApplicationImpl::ComposePaneAfterScroll() {
+        if (activeFlyout_ == FlyoutPanel::None || !flyoutBackdrop_ || !IsWindowVisible(flyoutBackdrop_)) return;
+        namespace pane = quicksift::core::pane;
+        // Backdrop: only the content viewport (moved children, exposed gaps) plus the
+        // overlay-scrollbar gutter, in backdrop client coordinates. The tab column,
+        // the tabs and the bottom inset are unchanged by a scroll.
+        RECT track{}, thumb{};
+        const int gutterRight = PaneScrollbarGeometry(track, thumb) ? static_cast<int>(track.right) :
+            static_cast<int>(paneViewport_.right);
+        const pane::Rect dirty = pane::ScrollRepaintRect(
+            pane::Rect{ static_cast<int>(paneViewport_.left), static_cast<int>(paneViewport_.top),
+                static_cast<int>(paneViewport_.right), static_cast<int>(paneViewport_.bottom) },
+            gutterRight);
+        RECT self{};
+        GetWindowRect(flyoutBackdrop_, &self);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&self), 2);
+        RECT backdropDirty{ dirty.left - self.left, dirty.top - self.top,
+            dirty.right - self.left, dirty.bottom - self.top };
+        const int aa = DipToPx(kPaneScrollRepaintMarginDip); // AA fringe of the thumb
+        InflateRect(&backdropDirty, aa, aa);
+        RedrawWindow(flyoutBackdrop_, &backdropDirty, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN);
+        for (const auto& [child, natural] : paneNaturalRects_) {
+            (void)natural;
+            if (child && IsWindowVisible(child)) RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+        }
+        // One synchronous compose per applied frame (at most one per kPaneScrollFrameMs),
+        // backdrop first, then the shown children; wheel messages in between only
+        // move the offset. No tabs and no z-order changes.
+        UpdateWindow(flyoutBackdrop_);
+        for (const auto& [child, natural] : paneNaturalRects_) {
+            (void)natural;
+            if (child && IsWindowVisible(child)) UpdateWindow(child);
+        }
     }
 
     bool QuickSiftApplicationImpl::HandlePaneWheel(WPARAM wParam, LPARAM lParam) {
@@ -997,7 +1106,7 @@ namespace {
         RECT pane = LeftPaneRect(width, height);
         // Move/size/quiet-region the backdrop only — no mid-animation ShowWindow,
         // no SetWindowRgn TRUE, no parent erase under children.
-        PlaceLeftPaneBackdrop(pane, !IsRectEmpty(&pane));
+        const bool restacked = PlaceLeftPaneBackdrop(pane, !IsRectEmpty(&pane));
 
         const bool showContent = LeftPaneShouldShowContent();
         // Full child layout only when content visibility flips — children are shown
@@ -1014,8 +1123,13 @@ namespace {
             }
             return;
         }
-        if (leftPaneContentVisible_) {
+        if (leftPaneContentVisible_ && restacked) {
             // Z-order only; invalidate once without UPDATENOW (compose with next paint).
+            // Only when the backdrop actually changed z-slot or was shown: in its slot
+            // (directly above the canvas floor) every pane child and tab is already
+            // above it, and tab pixels do not depend on the open blend. Doing this on
+            // every 16 ms tick re-raised every child and repainted all six GDI+ tabs
+            // per frame of the open/close animation (0.9.6.0 sidebar lag fix).
             RaiseLeftPaneContentAboveBackdrop();
             for (HWND tab : flyoutTabs_) {
                 if (tab && IsWindowVisible(tab))
@@ -1097,44 +1211,41 @@ namespace {
     }
 
 
-    void QuickSiftApplicationImpl::DrawFlyoutBackdrop(DRAWITEMSTRUCT* draw) {
-        if (!draw || !draw->hDC) return;
-        if (paneFirstPaintPending_ && activeFlyout_ != FlyoutPanel::None) {
-            // Open request -> first backdrop paint (the input-to-pixels latency).
-            paneFirstPaintPending_ = false;
-            const bool first = !paneEverPainted_;
-            paneEverPainted_ = true;
-            LogPaneTiming(L"pane_first_paint", activeFlyout_, first, PaneMsSince(paneOpenRequestedAt_), nullptr);
-        }
-        const RECT& rc = draw->rcItem;
-        const int width = std::max(0, static_cast<int>(rc.right - rc.left));
-        const int height = std::max(0, static_cast<int>(rc.bottom - rc.top));
-        if (width <= 0 || height <= 0) return;
-
+    PaneBackdropPaintKey QuickSiftApplicationImpl::CurrentPaneBackdropPaintKey(int width, int height) const {
+        PaneBackdropPaintKey key{};
+        key.width = width;
+        key.height = height;
         const float openBlend = std::clamp(leftPaneOpenBlend_, 0.0f, 1.0f);
         const float ease = quicksift::ui::animation::Ease(quicksift::ui::animation::Curve::Smoothstep, openBlend);
-        const bool raised = ease > 0.15f;
+        key.raised = ease > 0.15f;
         // Same quantized radius as the HWND region (PlaceLeftPaneBackdrop): the
         // unquantized value used to differ by up to 1 DIP mid-animation, so the AA
         // border was cut by the region staircase at the corners.
-        const int radius = LeftPaneBackdropRadiusDip();
-        const ThemePalette palette = Palette();
+        key.radiusDip = LeftPaneBackdropRadiusDip();
+        key.stripEase = ease < 0.35f ? ease : -1.0f;
+        key.palette = Palette();
+        key.glass = LeftPaneFrostEnabled();
+        key.frosted = leftPaneFrostValid_ && key.glass && uiFramework_.HasPaneFrost() &&
+            leftPaneFrostTint_ == key.palette.panelStrong; // never the previous theme's tint
+        if (key.frosted) {
+            const POINT source = LeftPaneFrostSourceFor(flyoutBackdrop_);
+            key.frostSourceX = static_cast<int>(source.x);
+            key.frostSourceY = static_cast<int>(source.y);
+            key.frostGeneration = uiFramework_.PaneFrostGeneration();
+        }
+        key.dpi = currentDpi_;
+        return key;
+    }
 
-        // Double-buffer: opaque frost fill + grip chrome compose off-screen, then
-        // one BitBlt. Prevents mid-paint flicker and any AlphaBlend see-through.
-        HDC memDc = CreateCompatibleDC(draw->hDC);
-        HBITMAP memBm = memDc ? CreateCompatibleBitmap(draw->hDC, width, height) : nullptr;
-        HGDIOBJ oldBm = (memDc && memBm) ? SelectObject(memDc, memBm) : nullptr;
-        const bool buffered = memDc && memBm && oldBm;
-        HDC target = buffered ? memDc : draw->hDC;
-        RECT local = buffered ? RECT{ 0, 0, width, height } : rc;
-
-        if (leftPaneFrostValid_ && LeftPaneFrostEnabled() && uiFramework_.HasPaneFrost() &&
-            leftPaneFrostTint_ == Palette().panelStrong) { // never the previous theme's tint
+    void QuickSiftApplicationImpl::PaintFlyoutBackdropBase(HDC target, const RECT& local,
+        const PaneBackdropPaintKey& key, const ThemePalette& palette) {
+        const bool raised = key.raised;
+        const int radius = key.radiusDip;
+        if (key.frosted) {
             // Frosted material: the cached blurred canvas snapshot under the pane,
             // tinted with panelStrong (ui_frost), covering the whole pane (tab column,
             // content area and bottom action row), plus hairline + top wash.
-            uiFramework_.PaintPaneFrost(target, local, LeftPaneFrostSourceFor(flyoutBackdrop_),
+            uiFramework_.PaintPaneFrost(target, local, POINT{ key.frostSourceX, key.frostSourceY },
                 palette.panelStrong);
             uiFramework_.PaintFrostedPanelChrome(target, local, radius, raised, palette, currentDpi_);
         } else {
@@ -1147,7 +1258,9 @@ namespace {
 
         // Closed / nearly-closed hit strip: small visible affordance so the rail
         // reads as interactable without relying on hover alone.
-        if (ease < 0.35f) {
+        if (key.stripEase >= 0.0f) {
+            const float ease = key.stripEase;
+            const int width = static_cast<int>(local.right - local.left);
             const int stripW = std::max(1, width);
             const int accentW = std::max(2, DipToPx(3));
             const int gripH = DipToPx(28);
@@ -1166,33 +1279,93 @@ namespace {
                     BlendColor(palette.muted, palette.accent, 0.55f));
             }
         }
+    }
+
+    void QuickSiftApplicationImpl::DrawFlyoutBackdrop(DRAWITEMSTRUCT* draw) {
+        if (!draw || !draw->hDC) return;
+        if (paneFirstPaintPending_ && activeFlyout_ != FlyoutPanel::None) {
+            // Open request -> first backdrop paint (the input-to-pixels latency).
+            paneFirstPaintPending_ = false;
+            const bool first = !paneEverPainted_;
+            paneEverPainted_ = true;
+            LogPaneTiming(L"pane_first_paint", activeFlyout_, first, PaneMsSince(paneOpenRequestedAt_), nullptr);
+        }
+        const RECT& rc = draw->rcItem;
+        const int width = std::max(0, static_cast<int>(rc.right - rc.left));
+        const int height = std::max(0, static_cast<int>(rc.bottom - rc.top));
+        if (width <= 0 || height <= 0) return;
+
+        PaneBackdropPaintKey key = CurrentPaneBackdropPaintKey(width, height);
+        const ThemePalette& palette = key.palette;
+        const RECT local{ 0, 0, width, height };
 
         // Themed overlay scrollbar for an overflowing pane section (in the inset
-        // gutter right of the content viewport).
-        if (raised) {
-            RECT track{}, thumb{};
-            if (PaneScrollbarGeometry(track, thumb)) {
-                RECT self{};
-                GetWindowRect(flyoutBackdrop_, &self);
-                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&self), 2);
-                const int dx = static_cast<int>(local.left - self.left);
-                const int dy = static_cast<int>(local.top - self.top);
-                OffsetRect(&track, dx, dy);
-                OffsetRect(&thumb, dx, dy);
-                uiFramework_.PaintOverlayScrollbar(target, thumb, track, false, false, palette, currentDpi_);
-            }
+        // gutter right of the content viewport), in backdrop-local coordinates.
+        RECT track{}, thumb{};
+        bool scrollbar = false;
+        if (key.raised && PaneScrollbarGeometry(track, thumb)) {
+            RECT self{};
+            GetWindowRect(flyoutBackdrop_, &self);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&self), 2);
+            OffsetRect(&track, -self.left, -self.top);
+            OffsetRect(&thumb, -self.left, -self.top);
+            scrollbar = true;
         }
 
-        if (buffered) {
-            BitBlt(draw->hDC, rc.left, rc.top, width, height, memDc, 0, 0, SRCCOPY);
-            SelectObject(memDc, oldBm);
-            DeleteObject(memBm);
-            DeleteDC(memDc);
-        } else {
-            if (oldBm) SelectObject(memDc, oldBm);
-            if (memBm) DeleteObject(memBm);
-            if (memDc) DeleteDC(memDc);
+        // Only the dirty part reaches the screen (a scroll invalidates the viewport
+        // and gutter, not the whole pane).
+        RECT dirty = rc;
+        RECT clip{};
+        const int clipKind = GetClipBox(draw->hDC, &clip);
+        if (clipKind != ERROR && clipKind != NULLREGION) IntersectRect(&dirty, &rc, &clip);
+        else if (clipKind == NULLREGION) return;
+        if (IsRectEmpty(&dirty)) return;
+        RECT dirtyLocal = dirty;
+        OffsetRect(&dirtyLocal, -rc.left, -rc.top);
+        const int dw = static_cast<int>(dirtyLocal.right - dirtyLocal.left);
+        const int dh = static_cast<int>(dirtyLocal.bottom - dirtyLocal.top);
+
+        // Base layer (frost/solid fill + GDI+ chrome + grip): re-rendered only when
+        // an input changed (0.9.6.0 sidebar lag fix; it used to allocate a full-pane
+        // bitmap and repaint everything on every scroll tick, hover and frost
+        // neighbour invalidate). Each paint is then one clip-box blit plus the
+        // scrollbar composed in a reused buffer: still a single opaque BitBlt to the
+        // screen (no flicker, no AlphaBlend see-through).
+        HDC base = paneBackdropBase_.Begin(draw->hDC, width, height);
+        if (!base) {
+            // Surface unavailable (low GDI resources / out of range): paint directly.
+            PaintFlyoutBackdropBase(draw->hDC, rc, key, palette);
+            if (scrollbar) {
+                OffsetRect(&track, rc.left, rc.top);
+                OffsetRect(&thumb, rc.left, rc.top);
+                uiFramework_.PaintOverlayScrollbar(draw->hDC, thumb, track, false, false, palette, currentDpi_);
+            }
+            paneBackdropBaseValid_ = false;
+            return;
         }
+        key.surfaceGeneration = paneBackdropBase_.Generation();
+        if (!paneBackdropBaseValid_ || !(key == paneBackdropKey_)) {
+            PatBlt(base, 0, 0, width, height, BLACKNESS); // the blank a fresh bitmap gave
+            PaintFlyoutBackdropBase(base, local, key, palette);
+            paneBackdropKey_ = key;
+            paneBackdropBaseValid_ = true;
+        }
+        HDC compose = scrollbar ? paneBackdropCompose_.Begin(draw->hDC, width, height) : nullptr;
+        if (compose) {
+            BitBlt(compose, dirtyLocal.left, dirtyLocal.top, dw, dh, base, dirtyLocal.left, dirtyLocal.top, SRCCOPY);
+            uiFramework_.PaintOverlayScrollbar(compose, thumb, track, false, false, palette, currentDpi_);
+            BitBlt(draw->hDC, dirty.left, dirty.top, dw, dh, compose, dirtyLocal.left, dirtyLocal.top, SRCCOPY);
+            paneBackdropCompose_.End();
+        } else {
+            if (scrollbar) {
+                // No compose buffer: draw the thumb on the cached base (clip box only
+                // reaches the screen) and drop the cache, since it now holds the thumb.
+                uiFramework_.PaintOverlayScrollbar(base, thumb, track, false, false, palette, currentDpi_);
+                paneBackdropBaseValid_ = false;
+            }
+            BitBlt(draw->hDC, dirty.left, dirty.top, dw, dh, base, dirtyLocal.left, dirtyLocal.top, SRCCOPY);
+        }
+        paneBackdropBase_.End();
     }
 
 
@@ -2330,9 +2503,11 @@ namespace {
             const int index = static_cast<int>(draw->itemID);
             if (index >= 0 && index < static_cast<int>(libraryPaths_.size())) {
                 const std::wstring& path = libraryPaths_[index];
-                const bool isCurrent = (_wcsicmp(path.c_str(), currentFolder_.wstring().c_str()) == 0);
-                MenuItem item{};
-                item.text = fs::path(path).filename().wstring();
+                // No per-item allocation: native() is the stored wide path, the name
+                // was split once in RefreshLibraryList, and the item model is reused.
+                const bool isCurrent = (_wcsicmp(path.c_str(), currentFolder_.native().c_str()) == 0);
+                MenuItem& item = libraryItemScratch_;
+                item.text.assign(index < static_cast<int>(libraryNames_.size()) ? libraryNames_[index] : path);
                 item.command = ID_LIBRARY_LIST;
                 uiFramework_.PaintMenuItem(draw->hDC, draw->rcItem, item, isCurrent,
                     Palette(), static_cast<UINT>(std::lround(CanvasDpi())), uiFont_);

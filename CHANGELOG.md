@@ -29,6 +29,16 @@
 
 - **Scrolling the Settings pane past the top no longer piles its buttons and section titles on top of each other.** When scrolling returned to the very top, the controls that had stayed fully visible kept their scrolled position while the ones scrolled out of view came back at their normal place, so they overlapped near the top. Every control is now placed from the layout at the clamped scroll position (one batched move), in every section that scrolls. Huge wheel deltas are clamped safely, and precision-touchpad scrolling accumulates small movements instead of dropping them.
 
+### Fixed: left pane (sidebar) lag
+
+- **Scrolling the left pane, opening and closing it, and hovering its buttons no longer lag.** The pane looks and behaves as before. These were the causes:
+  - **Every wheel message repainted the whole pane.** Each one re-stacked every pane control and all six tabs, then repainted the backdrop, every control and every tab on the spot. A fast wheel spin or a precision touchpad sends far more messages than the screen shows frames, so these repaints queued up behind each other. Now each wheel message only records the scroll position. Controls move and repaint at most once per frame (16 ms), right away when a frame has passed and otherwise from a one-shot timer. A scroll repaints only the content area, its scrollbar and the controls that moved, not the tabs or the z-order.
+  - **Scrolling also repainted the title bar and status bar.** A control cut off at the top or bottom of the content area made each wheel tick repaint the window under its full outline, even though the control never drew outside the pane. Now that happens only where the control could actually have drawn.
+  - **The open and close animation repainted all six tabs every frame.** It also re-stacked every control each frame. That now happens only when the pane's backdrop changes stacking order.
+  - **Each pane surface allocated a new off-screen bitmap on every paint.** This applied to the backdrop, tabs, buttons, labels and library list, and the backdrop also redrew its frosted fill and outline each time. The backdrop now keeps its finished image until something it depends on changes and copies only the part that needs repainting. The other surfaces reuse one off-screen bitmap.
+  - **Rebuilding the frosted background was slow.** It is now about 40% faster (7.2 → 4.3 ms at 100% scaling, 30.1 → 18.7 ms at 200%, measured on the build host) and gives exactly the same pixels.
+  - **Drawing library folder names allocated memory for every row.** Names are now computed once when the list is filled.
+
 ### Responsiveness and cache maintenance
 
 - Failed-decoder Windows Shell previews no longer run handlers during painting. A low-priority, bounded child process provides fallback pixels; an unresponsive handler is stopped after 5 seconds without holding up normal app shutdown. Failed requests are cached for 30 seconds, and file/catalog identity or thumbnail size changes invalidate the entry. Fallbacks are capped at 1024 pixels and 32 MiB of GPU surfaces.

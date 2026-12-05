@@ -242,6 +242,9 @@ inline constexpr UINT_PTR ID_TIMER_USER_COMMENT_RETRY = 24;
 inline constexpr UINT_PTR ID_TIMER_LIBRARY_LIST_RETRY = 25;
 inline constexpr UINT_PTR ID_TIMER_BLOCKING_WAIT = 26;
 inline constexpr UINT_PTR ID_TIMER_SHELL_PREVIEW = 27;
+// Left-pane wheel scroll: one-shot trailing flush of a scroll offset that arrived
+// within a frame of the last applied one (core::pane::GateScrollApply).
+inline constexpr UINT_PTR ID_TIMER_PANE_SCROLL_FRAME = 28;
 
 inline constexpr UINT_PTR kFaceWarningTooltipId = 1;
 

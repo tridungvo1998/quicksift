@@ -44,6 +44,15 @@ struct PaneState {
     std::array<int, 7> paneScrollOffset_{}; // indexed by FlyoutPanel
     // Sub-step precision-touchpad wheel remainder for the active pane (reset on tab change/edge).
     quicksift::core::pane::WheelAccumulator paneWheel_{};
+    // Wheel scroll frame gate (core::pane::GateScrollApply): the offset updates per
+    // wheel message; child moves + the one compose run at most once per frame, and
+    // a trailing ID_TIMER_PANE_SCROLL_FRAME flush applies the last offset.
+    bool paneScrollApplyPending_ = false;
+    bool paneScrollFlushArmed_ = false;
+    bool paneScrollHasApplied_ = false;
+    FlyoutPanel paneScrollPendingPanel_ = FlyoutPanel::None; // section the pending offset belongs to
+    std::chrono::steady_clock::time_point paneScrollLastApply_{};
+    std::chrono::steady_clock::time_point paneScrollSlowLoggedAt_{};
     // [Pane] timing (core/pane_timing.h): LayoutControls fills paneLayoutTiming_
     // whenever pane content is laid out; open/reveal/first-paint are logged once
     // at INFO (first of each kind, or slow) and otherwise at TRACE.

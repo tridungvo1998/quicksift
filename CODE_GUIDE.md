@@ -131,7 +131,7 @@ Start with the first matching row.
 | Write-lane failure classification and lock-resolution retry | `src/core/write_retry_policy.h`; UI side `src/ui/metadata_write_lane_controller.cpp` |
 | "What is QuickSift waiting for?" text model | `src/core/blocking_wait.h`; dialog in `src/ui/blocking_wait_controller.cpp` |
 | Performance HUD text model | `src/core/hud_snapshot.h` |
-| Left-pane scroll geometry and caption-fit (truncation) test | `src/core/pane_scroll_policy.h` (`core::pane`, `core::caption::Truncated`) |
+| Left-pane scroll geometry, wheel-scroll frame gate and scroll repaint rect, and caption-fit (truncation) test | `src/core/pane_scroll_policy.h` (`core::pane`, `core::caption::Truncated`) |
 | Left-pane timing records (`[Pane]` / `[Startup]` lines) | `src/core/pane_timing.h` |
 | Early theme value shared by the pre-window read and `LoadSession` | `src/core/presentation_settings.h` |
 | Debug lock-order ranks | `src/core/lock_order.h` |
@@ -183,6 +183,7 @@ Start with the first matching row.
 | Cross-domain transaction tokens, cancellation, and shutdown | `src/transactions/transaction_coordinator.*` |
 | Portable popup/toast/alert state and hit testing | `src/ui/framework/ui_models.*` |
 | Reusable native controls, component painting, dropdowns, toasts, alerts, cards, badges, and title bar | `src/ui/framework/macos_ui_framework*` |
+| Reused grow-only off-screen GDI surface for buffered painting | `src/ui/framework/ui_offscreen_surface.h` (`OffscreenSurface`) |
 | UI colors, contrast, DPI conversion, and low-level drawing primitives | `src/ui/ui_design_system.*` |
 | Shared UI dimensions used across areas (title bar, status height, left-pane widths, radii) | `src/ui/ui_layout_metrics.h` (`quicksift::ui::layout::k*Dip`) |
 | Per-area layout numbers (window minimum size, left-pane sections, Settings rows, status bar, document windows) | `src/ui/ui_layout_constants.h` (namespaces `main_window`, `left_pane`, `status_bar`, `document`; includes `ui_layout_metrics.h`) |
@@ -772,6 +773,14 @@ These conventions were added in 0.9.5.0 rounds 19 and 20. Both `scripts/verify-s
 - **Session log browser (round 20)** as in §5.6. Read-only: the controller contains no delete, move or file-open call; `ReadSessionLogTail` validates the name, opens with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARSE_POINT`, rejects reparse points and reads at most `kMaxDisplayBytes`. Teardown joins `sessionLogWorker_`, and `lifecycle_checks` runs `SessionLogBrowserChecks`.
 - **Build failure help (round 20)** as in §4.1. Each build script dot-sources `build-failure-help.ps1` and has a trap that calls `Write-QuickSiftFailure` and exits 1. The `.cmd` wrappers keep `%ERRORLEVEL%` and explain a missing PowerShell (exit 9009).
 - **Layout constants.** The left-pane section layouts, the status bar, `OnGetMinMaxInfo` and the document-window chrome take DIPs from `ui_layout_constants.h`.
+- **Sidebar paint (0.9.6.0 lag fix).** Both verifiers enforce these rules for the left pane:
+  - `ScrollPaneBy` only stores the clamped offset and calls `RequestPaneScrollFrame`. Child moves and the one compose run at most once per `kPaneScrollFrameMs` (`core::pane::GateScrollApply`): at once when a frame has passed, otherwise from the one-shot `ID_TIMER_PANE_SCROLL_FRAME` flush.
+  - `ComposePaneAfterScroll` invalidates only the viewport plus the scrollbar gutter (`core::pane::ScrollRepaintRect`) and the shown children. It never touches the tabs or the z-order and never calls `RedrawActiveFlyoutContents`, which stays for layout and tab switches.
+  - `RepositionPaneScroll` repaints under a moved child only where it could have drawn (`core::pane::PaintConfinedToViewport`). A child clipped to, or fully inside, the viewport never invalidates the main window.
+  - `LayoutLeftPaneAnimationFrame` re-raises content and repaints the tabs only when `PlaceLeftPaneBackdrop` reports a restack or show.
+  - `DrawFlyoutBackdrop` caches its base layer by `PaneBackdropPaintKey` (size, radius, raised, grip ease, palette, DPI, glass, frost generation and source, surface generation). Each paint blits only the clip box, with the scrollbar composed in a reused buffer.
+  - `PaintBuffered`, and therefore `PaintItemBuffered`, paints into the framework's reused `OffscreenSurface` and falls back to a one-shot buffer only when nested or out of resources. The sidebar paint paths create no GDI surfaces and do no file or database I/O. The library item paint uses `libraryNames_` and a reused `MenuItem`.
+  - `frost::Build` rounds through `frost::ToChannelByte`, which gives the same results as `clamp(lround(v), 0, 255)` (checked by `sidebar_paint_checks`).
 
 ### Thumbnail viewport priority (2026-08-16)
 

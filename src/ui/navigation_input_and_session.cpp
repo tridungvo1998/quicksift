@@ -402,6 +402,10 @@ namespace quicksift::app {
             RefreshUserComment();
             return;
         }
+        if (timer == ID_TIMER_PANE_SCROLL_FRAME) {
+            OnPaneScrollFrameTimer();
+            return;
+        }
         if (timer == ID_TIMER_LIBRARY_LIST_RETRY) {
             KillTimer(hwnd_, ID_TIMER_LIBRARY_LIST_RETRY);
             RefreshLibraryList();

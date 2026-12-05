@@ -67,6 +67,16 @@ struct Image {
         static_cast<std::uint8_t>((p >> 8) & 0xFFu), static_cast<std::uint8_t>(p & 0xFFu) };
 }
 
+// Float channel -> byte, identical to clamp(lround(value), 0, 255) for every float
+// (NaN -> 0) without the libm call: the bilinear upscale runs it three times per
+// pane pixel, which dominated Build (0.9.6.0 sidebar lag fix). In range the double
+// sum value + 0.5 is exact, so truncation equals round-half-away-from-zero.
+[[nodiscard]] constexpr std::uint8_t ToChannelByte(float value) noexcept {
+    if (!(value > -0.5f)) return 0;    // also NaN
+    if (value >= 254.5f) return 255;   // also +inf
+    return static_cast<std::uint8_t>(static_cast<int>(static_cast<double>(value) + 0.5));
+}
+
 // Builds the frost image from 32-bit BGRA/BGRX source rows (`strideBytes` may
 // include padding). Returns an invalid Image for empty/invalid input. `tintAlpha`
 // is clamped to [0, 1]; 1 yields the solid tint.

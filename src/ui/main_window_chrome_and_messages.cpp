@@ -1264,6 +1264,9 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         uiFramework_.Motion().SetActivationHook({});
         uiFramework_.ShutdownAnimations();
         uiFramework_.ClearPaneFrost();
+        paneBackdropBase_.Reset();
+        paneBackdropCompose_.Reset();
+        paneBackdropBaseValid_ = false;
         if (libraryListBrush_) {
             DeleteObject(libraryListBrush_);
             libraryListBrush_ = nullptr;
@@ -1345,6 +1348,9 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         metadataWriteLaneTimerActive_ = false;
         KillTimer(hwnd_, ID_TIMER_USER_COMMENT_RETRY);
         KillTimer(hwnd_, ID_TIMER_LIBRARY_LIST_RETRY);
+        KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+        paneScrollFlushArmed_ = false;
+        paneScrollApplyPending_ = false;
     }
 
     // Staged service stops, each logged as a shutdown_stage event. Runs after

@@ -36,9 +36,7 @@ void BoxPass(std::vector<float>& data, std::vector<float>& scratch, int width, i
     data.swap(scratch);
 }
 
-std::uint8_t ToByte(float value) noexcept {
-    return static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(value)), 0, 255));
-}
+std::uint8_t ToByte(float value) noexcept { return ToChannelByte(value); }
 
 } // namespace
 
@@ -130,6 +128,9 @@ Image Build(const std::uint8_t* bgra, int width, int height, int strideBytes,
         xi1[static_cast<std::size_t>(x)] = std::min(x0 + 1, sw - 1);
         xf[static_cast<std::size_t>(x)] = sx - static_cast<float>(x0);
     }
+    // Same float expressions in the same order as before (bit-identical output);
+    // only the per-pixel rounding call and container indexing are cheaper.
+    const float* planes[3] = { channel[0].data(), channel[1].data(), channel[2].data() };
     for (int y = 0; y < height; ++y) {
         const float sy = std::clamp((static_cast<float>(y) + 0.5f) * inv - 0.5f, 0.0f,
             static_cast<float>(sh - 1));
@@ -147,7 +148,7 @@ Image Build(const std::uint8_t* bgra, int width, int height, int strideBytes,
             const float fx = xf[static_cast<std::size_t>(x)];
             std::uint8_t v[3];
             for (int k = 0; k < 3; ++k) {
-                const std::vector<float>& ch = channel[k];
+                const float* ch = planes[k];
                 const float top = ch[a] + (ch[b] - ch[a]) * fx;
                 const float bottom = ch[c] + (ch[d] - ch[c]) * fx;
                 v[k] = ToByte(top + (bottom - top) * fy);

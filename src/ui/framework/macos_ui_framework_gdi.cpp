@@ -703,6 +703,7 @@ void MacOsUiFramework::ClearPaneFrost() noexcept {
     paneFrostPrevious_ = nullptr;
     paneFrostWidth_ = 0;
     paneFrostHeight_ = 0;
+    ++paneFrostGeneration_;
 }
 
 void MacOsUiFramework::SetPaneFrost(const frost::Image& image) {
@@ -747,6 +748,7 @@ void MacOsUiFramework::SetPaneFrost(const frost::Image& image) {
         std::memcpy(rows + static_cast<std::size_t>(y) * stride,
             image.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(image.width), rowBytes);
     }
+    ++paneFrostGeneration_;
 }
 
 void MacOsUiFramework::PaintPaneFrost(HDC dc, const RECT& dest, POINT source,
@@ -797,6 +799,17 @@ void MacOsUiFramework::PaintBuffered(HDC target, const RECT& rect,
     const int width = std::max(0, static_cast<int>(rect.right - rect.left));
     const int height = std::max(0, static_cast<int>(rect.bottom - rect.top));
     if (width == 0 || height == 0) return;
+    const RECT local{ 0, 0, width, height };
+    // Reused surface (no per-paint GDI allocation). Cleared to black first so a
+    // painter sees the same blank buffer a fresh CreateCompatibleBitmap gave it.
+    if (HDC reused = paintSurface_.Begin(target, width, height)) {
+        PatBlt(reused, 0, 0, width, height, BLACKNESS);
+        paint(reused, local);
+        BitBlt(target, rect.left, rect.top, width, height, reused, 0, 0, SRCCOPY);
+        paintSurface_.End();
+        return;
+    }
+    // Nested buffered paint (the surface is busy) or no surface: one-shot buffer.
     HDC buffer = CreateCompatibleDC(target);
     HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, width, height) : nullptr;
     HGDIOBJ previous = bitmap ? SelectObject(buffer, bitmap) : nullptr;
@@ -806,7 +819,6 @@ void MacOsUiFramework::PaintBuffered(HDC target, const RECT& rect,
         paint(target, rect); // unbuffered fallback (low memory)
         return;
     }
-    const RECT local{ 0, 0, width, height };
     paint(buffer, local);
     BitBlt(target, rect.left, rect.top, width, height, buffer, 0, 0, SRCCOPY);
     SelectObject(buffer, previous);

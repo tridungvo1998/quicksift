@@ -421,11 +421,13 @@ void QuickSiftApplicationImpl::ShowLanguageMenu() {
         SendMessageW(libraryList_, WM_SETREDRAW, FALSE, 0);
         SendMessageW(libraryList_, LB_RESETCONTENT, 0, 0);
         libraryPaths_.clear();
+        libraryNames_.clear();
         for (const auto& [path, timestamp] : *folders) {
             (void)timestamp;
             libraryPaths_.push_back(path);
+            libraryNames_.push_back(fs::path(path).filename().wstring());
             SendMessageW(libraryList_, LB_ADDSTRING, 0,
-                reinterpret_cast<LPARAM>(fs::path(path).filename().c_str()));
+                reinterpret_cast<LPARAM>(libraryNames_.back().c_str()));
         }
         const std::wstring current = currentFolder_.wstring();
         for (int i = 0; i < static_cast<int>(libraryPaths_.size()); ++i) {

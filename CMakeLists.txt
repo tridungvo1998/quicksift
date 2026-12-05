@@ -343,6 +343,7 @@ set(QS_APP_SOURCES
     src/ui/framework/macos_ui_framework_form.cpp
     src/ui/ui_design_system.h
     src/ui/framework/macos_ui_framework.h
+    src/ui/framework/ui_offscreen_surface.h
     src/ui/framework/ui_models.h
     src/ui/framework/ui_animation.h
     src/ui/framework/ui_frost.h

@@ -13,11 +13,13 @@
 #include "ui/framework/ui_animation.h"
 #include "ui/framework/ui_frost.h"
 #include "ui/framework/ui_models.h"
+#include "ui/framework/ui_offscreen_surface.h"
 #include "ui/ui_design_system.h"
 
 #include <functional>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -456,6 +458,8 @@ public:
     void SetPaneFrost(const frost::Image& image);
     void ClearPaneFrost() noexcept;
     [[nodiscard]] bool HasPaneFrost() const noexcept { return paneFrostBitmap_ != nullptr; }
+    // Bumped by every SetPaneFrost/ClearPaneFrost: pane paint caches key on it.
+    [[nodiscard]] std::uint64_t PaneFrostGeneration() const noexcept { return paneFrostGeneration_; }
     void PaintPaneFrost(HDC dc, const RECT& dest, POINT source, COLORREF fallback) const;
     // Pane chrome over the frost: hairline rounded border + optional top wash.
     // Paints no base fill (the frost already is the material).
@@ -463,7 +467,8 @@ public:
         const ThemePalette& palette, UINT dpi) const;
     // One off-screen pass for an owner-drawn item: `background` fills the whole item,
     // `paint` draws it with a DRAWITEMSTRUCT retargeted to the buffer, then one BitBlt.
-    // Falls back to painting directly when the buffer cannot be created.
+    // Falls back to painting directly when the buffer cannot be created. The buffer
+    // is a reused grow-only surface (cleared to black like a fresh bitmap per use).
     void PaintItemBuffered(const DRAWITEMSTRUCT& draw,
         const std::function<void(HDC, const RECT&)>& background,
         const std::function<void(const DRAWITEMSTRUCT&)>& paint) const;
@@ -594,6 +599,10 @@ private:
     HDC paneFrostDc_ = nullptr;     // memory DC holding the frost DIB
     HBITMAP paneFrostBitmap_ = nullptr;
     HGDIOBJ paneFrostPrevious_ = nullptr;
+    std::uint64_t paneFrostGeneration_ = 0;
+    // PaintBuffered/PaintItemBuffered scratch (grow-only; nested use falls back to a
+    // one-shot buffer). Replaces a DC + bitmap create/delete on every pane paint.
+    mutable OffscreenSurface paintSurface_{};
     // PaintSidebarTab label font (bold kFamilyFallback, 10 DIP), created per DPI.
     mutable HFONT sidebarTabFont_ = nullptr;
     mutable UINT sidebarTabFontDpi_ = 0;

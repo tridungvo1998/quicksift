@@ -101,6 +101,46 @@ enum class Visibility { Hidden, Partial, Full };
     return Visibility::Partial;
 }
 
+
+// ---- Scroll repaint policy (0.9.6.0 sidebar lag fix) ----------------------------
+// A wheel stream (fast notch spin, precision touchpad) delivers far more messages
+// than frames. The offset updates per message (cheap); the child moves and the one
+// compose run at most once per frame: leading edge when a frame has elapsed since
+// the last apply, otherwise a one-shot trailing flush after the remainder.
+struct FrameGateDecision {
+    bool applyNow = false;
+    int delayMs = 0; // > 0 when deferred: arm the trailing flush for this long
+};
+[[nodiscard]] constexpr FrameGateDecision GateScrollApply(long long nowMs, long long lastApplyMs,
+    bool hasLastApply, int frameMs) noexcept {
+    if (frameMs <= 0 || !hasLastApply) return { true, 0 };
+    const long long elapsed = nowMs - lastApplyMs;
+    if (elapsed < 0 || elapsed >= frameMs) return { true, 0 }; // clock step back: never stall
+    const long long remaining = frameMs - elapsed;
+    return { false, static_cast<int>(remaining < 1 ? 1 : remaining) };
+}
+
+// Pixels a shown pane child can have put on screen at its current position. A child
+// clipped to the viewport (window region) or lying fully inside it never painted
+// outside the viewport, so moving it exposes only pane-backdrop pixels; anything
+// else (a fresh natural placement) may have painted its whole rect.
+[[nodiscard]] constexpr bool PaintConfinedToViewport(int top, int bottom, int viewTop, int viewBottom,
+    bool clippedToViewport) noexcept {
+    return clippedToViewport || Classify(top, bottom, viewTop, viewBottom) == Visibility::Full;
+}
+
+// The part of the pane backdrop a scroll changes: the content viewport (children
+// moved, gaps exposed) plus the overlay-scrollbar gutter to its right (thumb moved).
+// Tabs, the tab column and the bottom inset never change on a scroll.
+struct Rect { int left = 0; int top = 0; int right = 0; int bottom = 0; };
+[[nodiscard]] constexpr Rect ScrollRepaintRect(Rect viewport, int gutterRight) noexcept {
+    Rect rect = viewport;
+    if (gutterRight > rect.right) rect.right = gutterRight;
+    if (rect.bottom < rect.top) rect.bottom = rect.top;
+    if (rect.right < rect.left) rect.right = rect.left;
+    return rect;
+}
+
 } // namespace quicksift::core::pane
 
 namespace quicksift::core::caption {

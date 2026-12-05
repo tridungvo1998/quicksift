@@ -52,6 +52,26 @@ namespace quicksift::app {
 // Thread-safe (used on worker threads).
 std::wstring WindowsNameFold(std::wstring_view name);
 
+// Every input of the left-pane backdrop's base layer (DrawFlyoutBackdrop): equal
+// keys paint identical pixels, so the cached layer is blitted instead of repainted
+// (frost blit + GDI+ chrome on every scroll, hover or frost-neighbour invalidate).
+struct PaneBackdropPaintKey {
+    int width = -1;
+    int height = -1;
+    int radiusDip = -1;
+    bool raised = false;
+    bool glass = false;          // transparency effects (LeftPaneFrostEnabled)
+    bool frosted = false;        // frost layer used (valid, enabled, current tint)
+    float stripEase = -1.0f;     // ease while the hit-strip grip shows, else -1
+    int frostSourceX = 0;        // backdrop top-left in frost-image coordinates
+    int frostSourceY = 0;
+    std::uint64_t frostGeneration = 0;
+    std::uint64_t surfaceGeneration = 0;
+    UINT dpi = 0;
+    ThemePalette palette{};
+    bool operator==(const PaneBackdropPaintKey&) const = default;
+};
+
 // The plain state lives in cohesive structs (app/state/*.h) inherited privately:
 // member names and every use are unchanged; services, window/GDI/COM handles and
 // image caches stay here because their construction/destruction order matters.
@@ -343,7 +363,9 @@ private:
 
     // Keep backdrop under pane children (siblings). Raising the backdrop to HWND_TOP
     // every animation frame was burying tabs/buttons until hover invalidated them.
-    void PlaceLeftPaneBackdrop(const RECT& pane, bool show);
+    // Returns true when the backdrop was shown or moved to its z-slot (content must
+    // then be re-raised above it); false when only geometry changed.
+    bool PlaceLeftPaneBackdrop(const RECT& pane, bool show);
     // One quantized (2-DIP steps) radius for the backdrop region AND its painter.
     int LeftPaneBackdropRadiusDip() const noexcept;
     // WM_SETTINGCHANGE / WM_THEMECHANGED / WM_SYSCOLORCHANGE / DWM colorization:
@@ -370,6 +392,11 @@ private:
     void DrawFlyoutTab(DRAWITEMSTRUCT* draw, FlyoutPanel panel);
 
     void DrawFlyoutBackdrop(DRAWITEMSTRUCT* draw);
+    // Backdrop base layer (frost or solid fill, chrome, hit-strip grip): everything
+    // but the overlay scrollbar. Cached in paneBackdropBase_ keyed on its inputs.
+    void PaintFlyoutBackdropBase(HDC target, const RECT& local, const PaneBackdropPaintKey& key,
+        const ThemePalette& palette);
+    [[nodiscard]] PaneBackdropPaintKey CurrentPaneBackdropPaintKey(int width, int height) const;
     // ---- Left-pane frost + flicker-free pane painting (0.9.4.0 bug-fix round) ----
     // Backdrop z-slot: directly above the canvas (and the search input that sits on
     // it), below every pane content sibling. Returns the hWndInsertAfter to use, or
@@ -394,11 +421,20 @@ private:
     void ApplyPaneScroll(const RECT& viewport);
     void RepositionPaneScroll();
     bool ScrollPaneBy(int deltaPx);
+    // Frame-gated apply of the scroll offset (leading edge, trailing timer flush).
+    void RequestPaneScrollFrame();
+    void ApplyPaneScrollFrame();
+    void OnPaneScrollFrameTimer();
+    // Scroll repaint: the backdrop's viewport + scrollbar gutter and the shown
+    // children only, composed once (no tabs, no z-order changes).
+    void ComposePaneAfterScroll();
     bool HandlePaneWheel(WPARAM wParam, LPARAM lParam);
     void EnsurePaneControlVisible(HWND control);
     bool PaneScrollbarGeometry(RECT& track, RECT& thumb) const;
     bool IsPaneScrollableChild(HWND window) const;
-    void InvalidateUnderHiddenPaneChild(HWND window);
+    // `painted` (main-client coords): the pixels the child can have drawn; nullptr =
+    // its whole window rect.
+    void InvalidateUnderHiddenPaneChild(HWND window, const RECT* painted = nullptr);
     void PaintLibraryList(HWND hwnd);
     RECT LibraryListThumbRect(HWND list) const;
     HBRUSH LibraryListBrush();
@@ -1458,6 +1494,15 @@ void ShowColorLabelMenu();
     ComPtr<ID2D1Bitmap1> leftPaneFrostReadback_;
     D2D1_SIZE_U leftPaneFrostReadbackSize_{};
     HBRUSH libraryListBrush_ = nullptr;
+    // Left-pane backdrop paint cache (0.9.6.0 sidebar lag fix): the base layer is
+    // re-rendered only when its key changes; each paint blits the dirty clip box and
+    // composes the overlay scrollbar in a reused buffer.
+    quicksift::ui::framework::OffscreenSurface paneBackdropBase_;
+    quicksift::ui::framework::OffscreenSurface paneBackdropCompose_;
+    PaneBackdropPaintKey paneBackdropKey_{};
+    bool paneBackdropBaseValid_ = false;
+    // Reused owner-draw library item model (text capacity kept between paints).
+    MenuItem libraryItemScratch_{};
     COLORREF libraryListBrushColor_ = CLR_INVALID;
     // Child that owned keyboard focus when the main window was deactivated; restored
     // on WA_ACTIVE / WA_CLICKACTIVE (DefWindowProc would focus the frame itself).
