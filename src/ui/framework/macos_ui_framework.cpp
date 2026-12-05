@@ -1,6 +1,7 @@
 // OWNER: Central native control construction and shared component interaction behavior.
 #include "ui/framework/macos_ui_framework.h"
 #include "ui/ui_layout_metrics.h"
+#include "core/pane_scroll_policy.h"
 
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -979,7 +980,10 @@ LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc(HWND window, UINT message,
     case WM_ERASEBKGND:
         return 1;
     case WM_MOUSEMOVE:
-        if (!GetPropW(window, kButtonHotProperty)) {
+        // Repaint only on a real hover change (core::hover::Transition): moves inside
+        // a hot button invalidate nothing.
+        if (quicksift::core::hover::Transition(GetPropW(window, kButtonHotProperty) != nullptr, true) ==
+            quicksift::core::hover::Change::Enter) {
             SetPropW(window, kButtonHotProperty, reinterpret_cast<HANDLE>(1));
             TRACKMOUSEEVENT track{ sizeof(TRACKMOUSEEVENT), TME_LEAVE, window, 0 };
             TrackMouseEvent(&track);
@@ -1000,9 +1004,14 @@ LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc(HWND window, UINT message,
     case WM_MOUSELEAVE:
         if (GetPropW(window, L"QuickSift.OverflowText")) TraceOverflow(window, L"hover-leave");
         HideOverflowTip(window);
-        RemovePropW(window, kButtonHotProperty);
-        hover(false, true); // macOS-style: the hover fades out too
-        InvalidateRect(window, nullptr, FALSE);
+        // A leave for a button already cleared (hidden, disabled) is no change: no
+        // fade restart and no repaint.
+        if (quicksift::core::hover::Transition(GetPropW(window, kButtonHotProperty) != nullptr, false) ==
+            quicksift::core::hover::Change::Leave) {
+            RemovePropW(window, kButtonHotProperty);
+            hover(false, true); // macOS-style: the hover fades out too
+            InvalidateRect(window, nullptr, FALSE);
+        }
         break;
     case WM_WINDOWPOSCHANGED: {
         const auto* position = reinterpret_cast<const WINDOWPOS*>(lParam);

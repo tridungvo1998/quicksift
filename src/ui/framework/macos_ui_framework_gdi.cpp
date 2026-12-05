@@ -82,6 +82,31 @@ bool MacOsUiFramework::PaintButton(HDC dc, const RECT& sourceRect,
     const ButtonPresentation& presentation, const ThemePalette& palette,
     UINT dpi, HFONT normalFont, HFONT semiboldFont) const {
     if (!dc) return false;
+    // Hover-flicker fix: a button that paints its own parent-coloured rect (title
+    // bar, toolbar, filter, document and form buttons) is composed off-screen and
+    // presented in one BitBlt, so a hover-fade frame never shows its corner fill,
+    // shadow, fill, sheen, border and caption as separate screen updates. The lambda
+    // captures one pointer (fits std::function's small buffer: no per-frame heap).
+    if (presentation.parentSurface && !paintSurface_.InUse() &&
+        sourceRect.right > sourceRect.left && sourceRect.bottom > sourceRect.top) {
+        struct Args {
+            const MacOsUiFramework* self; const ButtonPresentation* presentation;
+            const ThemePalette* palette; UINT dpi; HFONT normal; HFONT semibold; bool truncated;
+        } args{ this, &presentation, &palette, dpi, normalFont, semiboldFont, false };
+        Args* const context = &args;
+        PaintBuffered(dc, sourceRect, [context](HDC buffer, const RECT& local) {
+            context->truncated = context->self->PaintButtonLayers(buffer, local, *context->presentation,
+                *context->palette, context->dpi, context->normal, context->semibold);
+        });
+        return args.truncated;
+    }
+    return PaintButtonLayers(dc, sourceRect, presentation, palette, dpi, normalFont, semiboldFont);
+}
+
+bool MacOsUiFramework::PaintButtonLayers(HDC dc, const RECT& sourceRect,
+    const ButtonPresentation& presentation, const ThemePalette& palette,
+    UINT dpi, HFONT normalFont, HFONT semiboldFont) const {
+    if (!dc) return false;
     RECT rect = sourceRect;
     const bool title = presentation.role == ButtonRole::TitleBar;
     const bool header = presentation.role == ButtonRole::Header;
@@ -985,6 +1010,29 @@ bool MacOsUiFramework::IsCheckboxChecked(HWND checkbox) noexcept {
 }
 
 void MacOsUiFramework::PaintCheckbox(HDC dc, const RECT& rect, std::wstring_view text, bool checked,
+    bool hot, bool focused, bool disabled, const ThemePalette& palette, UINT dpi,
+    HFONT font, COLORREF parentSurface) const {
+    if (!dc) return;
+    // Same hover-flicker fix as PaintButton: the checkbox fills its whole rect with
+    // the parent surface, so it is composed off-screen and presented in one BitBlt.
+    if (parentSurface != CLR_INVALID && !paintSurface_.InUse() &&
+        rect.right > rect.left && rect.bottom > rect.top) {
+        struct Args {
+            const MacOsUiFramework* self; std::wstring_view text; bool checked; bool hot; bool focused;
+            bool disabled; const ThemePalette* palette; UINT dpi; HFONT font; COLORREF surface;
+        } args{ this, text, checked, hot, focused, disabled, &palette, dpi, font, parentSurface };
+        const Args* const context = &args;
+        PaintBuffered(dc, rect, [context](HDC buffer, const RECT& local) {
+            context->self->PaintCheckboxLayers(buffer, local, context->text, context->checked, context->hot,
+                context->focused, context->disabled, *context->palette, context->dpi, context->font,
+                context->surface);
+        });
+        return;
+    }
+    PaintCheckboxLayers(dc, rect, text, checked, hot, focused, disabled, palette, dpi, font, parentSurface);
+}
+
+void MacOsUiFramework::PaintCheckboxLayers(HDC dc, const RECT& rect, std::wstring_view text, bool checked,
     bool hot, bool focused, bool disabled, const ThemePalette& palette, UINT dpi,
     HFONT font, COLORREF parentSurface) const {
     if (!dc) return;

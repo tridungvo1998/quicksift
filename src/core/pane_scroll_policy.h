@@ -157,3 +157,20 @@ namespace quicksift::core::caption {
 }
 
 } // namespace quicksift::core::caption
+
+namespace quicksift::core::hover {
+
+// Hover repaint rule (0.9.6.0 hover-flicker fix): pointer messages repaint a
+// control only when its hot state actually changes. WM_MOUSEMOVE inside an already
+// hot button and a WM_MOUSELEAVE for a button that is no longer hot (hidden,
+// disabled, cleared) change nothing, so they neither invalidate nor restart the fade.
+enum class Change { None, Enter, Leave };
+[[nodiscard]] constexpr Change Transition(bool wasHot, bool isHot) noexcept {
+    if (wasHot == isHot) return Change::None;
+    return isHot ? Change::Enter : Change::Leave;
+}
+[[nodiscard]] constexpr bool NeedsRepaint(bool wasHot, bool isHot) noexcept {
+    return Transition(wasHot, isHot) != Change::None;
+}
+
+} // namespace quicksift::core::hover

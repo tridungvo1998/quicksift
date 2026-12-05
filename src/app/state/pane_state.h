@@ -8,6 +8,7 @@
 
 #include "app/state/app_state_common.h"
 #include "core/pane_scroll_policy.h"
+#include "core/smooth_scroll_policy.h"
 #include "core/pane_timing.h"
 
 namespace quicksift::app::state {
@@ -53,6 +54,12 @@ struct PaneState {
     FlyoutPanel paneScrollPendingPanel_ = FlyoutPanel::None; // section the pending offset belongs to
     std::chrono::steady_clock::time_point paneScrollLastApply_{};
     std::chrono::steady_clock::time_point paneScrollSlowLoggedAt_{};
+    // Smooth scroll (core::pane::SmoothScroll): the applied offset eases toward the
+    // wheel/keyboard target, one step per ID_TIMER_PANE_SCROLL_FRAME frame; the
+    // timer stops once settled. Belongs to paneScrollPendingPanel_.
+    quicksift::core::pane::SmoothScroll paneSmooth_{};
+    quicksift::core::pane::WheelInputState paneWheelInput_{};
+    std::chrono::steady_clock::time_point paneSmoothLastStep_{};
     // [Pane] timing (core/pane_timing.h): LayoutControls fills paneLayoutTiming_
     // whenever pane content is laid out; open/reveal/first-paint are logged once
     // at INFO (first of each kind, or slow) and otherwise at TRACE.

@@ -49,6 +49,19 @@ namespace quicksift::app {
         }
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
         const bool shift = GetKeyState(VK_SHIFT) < 0;
+        // PageUp/PageDown with keyboard focus on a left-pane button page-scroll the
+        // pane (eased like the wheel; instant with reduced motion). Home/End stay the
+        // global first/last-photo shortcuts; the library list, language selector and
+        // comment field keep their own native paging.
+        if ((key == VK_PRIOR || key == VK_NEXT) && !ctrl && message.message == WM_KEYDOWN &&
+            IsPaneScrollableChild(message.hwnd)) {
+            wchar_t className[16]{};
+            GetClassNameW(message.hwnd, className, static_cast<int>(std::size(className)));
+            if (_wcsicmp(className, WC_BUTTONW) == 0 && ScrollPanePage(key == VK_NEXT)) {
+                MarkInteraction();
+                return true;
+            }
+        }
         const bool globalNavigation = key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN ||
             key == VK_HOME || key == VK_END || key == VK_ESCAPE || key == VK_DELETE;
         const bool globalShortcut = ctrl && (key == L'Z' || key == L'Y');
@@ -335,7 +348,23 @@ namespace quicksift::app {
         const TrafficLight next = HitTrafficLight(point);
         if (next == hoveredTrafficLight_) return;
         hoveredTrafficLight_ = next;
-        InvalidateTitleBar();
+        InvalidateTrafficLights();
+    }
+
+
+    void QuickSiftApplicationImpl::InvalidateTrafficLights() {
+        // Hover-flicker fix: a traffic-light hover change repaints only the three
+        // lights (plus their glow/AA margin), not the whole title bar and the
+        // buttons composed over it. Fullscreen draws them on the overlay window.
+        if (fullscreen_ && titleOverlay_) {
+            InvalidateTitleBar();
+            return;
+        }
+        RECT lights = TrafficLightRect(TrafficLight::Close);
+        const RECT zoom = TrafficLightRect(TrafficLight::Zoom);
+        UnionRect(&lights, &lights, &zoom);
+        InflateRect(&lights, DipToPx(kTrafficLightRepaintMarginDip), DipToPx(kTrafficLightRepaintMarginDip));
+        InvalidateRect(hwnd_, &lights, FALSE);
     }
 
 
@@ -723,7 +752,7 @@ namespace quicksift::app {
             app->trackingTitleMouse_ = false;
             if (app->pressedTrafficLight_ == TrafficLight::None) {
                 app->hoveredTrafficLight_ = TrafficLight::None;
-                app->InvalidateTitleBar();
+                app->InvalidateTrafficLights();
             }
             return 0;
         case WM_LBUTTONDOWN: {
@@ -1001,14 +1030,14 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         case WM_NCMOUSEMOVE:
             if (hoveredTrafficLight_ != TrafficLight::None) {
                 hoveredTrafficLight_ = TrafficLight::None;
-                InvalidateTitleBar();
+                InvalidateTrafficLights();
             }
             return DefWindowProc(hwnd_, message, wParam, lParam);
         case WM_MOUSELEAVE:
             trackingTitleMouse_ = false;
             if (pressedTrafficLight_ == TrafficLight::None) {
                 hoveredTrafficLight_ = TrafficLight::None;
-                InvalidateTitleBar();
+                InvalidateTrafficLights();
             }
             return 0;
         case WM_LBUTTONDOWN:
@@ -1351,6 +1380,7 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
         paneScrollFlushArmed_ = false;
         paneScrollApplyPending_ = false;
+        paneSmooth_.animating = false;
     }
 
     // Staged service stops, each logged as a shutdown_stage event. Runs after

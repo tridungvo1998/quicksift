@@ -144,6 +144,7 @@ add_library(QuickSiftCore STATIC
     src/core/presentation_settings.h
     src/core/hud_snapshot.h
     src/core/pane_scroll_policy.h
+    src/core/smooth_scroll_policy.h
     src/core/pane_timing.h
     src/core/worker_lifetime.h
     src/core/log_retention.h
@@ -309,6 +310,7 @@ set(QS_APP_SOURCES
     src/core/presentation_settings.h
     src/core/hud_snapshot.h
     src/core/pane_scroll_policy.h
+    src/core/smooth_scroll_policy.h
     src/core/pane_timing.h
     src/core/worker_lifetime.h
     src/core/log_retention.h

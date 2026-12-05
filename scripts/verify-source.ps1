@@ -998,11 +998,11 @@ foreach ($Check in @('animation_checks', 'batch_match_checks', 'design_tokens_ch
         'overlay_and_frost_checks', 'priority_policy_checks', 'ratings_exchange_checks', 'raw_preview_checks',
         'search_query_checks', 'thumbnail_layout_checks', 'ui_state_checks', 'write_lane_checks',
         'sidecar_write_checks', 'lifecycle_checks', 'view_load_checks', 'filmstrip_checks',
-        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks', 'sidebar_paint_checks')) {
+        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks', 'sidebar_paint_checks', 'smooth_scroll_checks')) {
     [void](Read-SourceText "scripts\checks\$Check.cpp")
 }
 foreach ($Relative in @('src\core\blocking_wait.cpp', 'src\core\blocking_wait.h', 'src\core\presentation_settings.h',
-        'src\core\hud_snapshot.h', 'src\core\pane_scroll_policy.h', 'src\core\sidecar_write_policy.h', 'src\core\metadata_gate_policy.h', 'src\core\metadata_lane_policy.h', 'src\core\metadata_progress.h',
+        'src\core\hud_snapshot.h', 'src\core\pane_scroll_policy.h', 'src\core\smooth_scroll_policy.h', 'src\core\sidecar_write_policy.h', 'src\core\metadata_gate_policy.h', 'src\core\metadata_lane_policy.h', 'src\core\metadata_progress.h',
         'src\ui\blocking_wait_controller.cpp', 'scripts\check-localization.py')) {
     [void](Read-SourceText $Relative)
     if (-not $CMakeText.Contains($Relative.Replace('\', '/')) -and $Relative.StartsWith('src')) {
@@ -1040,8 +1040,17 @@ foreach ($Token in @('pane::NeedsReposition(', 'pane::ScrolledTop(', 'BeginDefer
 if ([regex]::IsMatch($RepositionBody, 'offset\s*!=\s*0\s*\|\|\s*wasClipped')) {
     throw 'RepositionPaneScroll must not skip moves at offset 0 (Settings clump regression).'
 }
-if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::ScrollPaneBy(')).Contains('pane::ScrollBy(')) {
-    throw 'ScrollPaneBy must use the saturating clamp helper.'
+# Smooth scroll: ScrollPaneBy goes through the eased/direct model, whose every
+# target/position write is the saturating clamp (core/smooth_scroll_policy.h).
+$ScrollByBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::ScrollPaneBy(')
+foreach ($Token in @('pane::SmoothScrollBy(', 'pane::ScrollDirectBy(')) {
+    if (-not $ScrollByBody.Contains($Token)) { throw "ScrollPaneBy must use the clamped smooth-scroll model: $Token" }
+}
+$SmoothCoreText = Remove-CppComments (Read-SourceText 'src\core\smooth_scroll_policy.h')
+foreach ($Name in @('inline bool SmoothScrollTo(', 'inline bool ScrollDirectBy(')) {
+    if (-not [regex]::IsMatch((Get-FunctionBody $SmoothCoreText $Name), '(?<![A-Za-z_])ScrollBy\(')) {
+        throw "smooth scroll $Name must use the saturating clamp helper ScrollBy"
+    }
 }
 if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::HandlePaneWheel(')).Contains('pane::TakeWheelPixels(')) {
     throw 'HandlePaneWheel must accumulate high-resolution wheel deltas.'
@@ -1099,11 +1108,16 @@ $SidebarIoTokens = @('CreateFileW', 'CreateFile(', '_wfopen', 'fopen(', 'std::if
     'ReadFile(', 'sqlite3_', 'persistentCache_', 'PersistentCache')
 $SidebarResourceTokens = @('CreateCompatibleBitmap', 'CreateCompatibleDC', 'CreateDIBSection', 'CreateBitmap(')
 $ScrollPaneBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::ScrollPaneBy(')
-if (-not $ScrollPaneBody.Contains('RequestPaneScrollFrame()')) {
+$ScrollMotionBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::BeginPaneScrollMotion(')
+if (-not $ScrollPaneBody.Contains('BeginPaneScrollMotion(') -or -not $ScrollMotionBody.Contains('RequestPaneScrollFrame()')) {
     throw 'ScrollPaneBy must hand the move + compose to the frame gate (RequestPaneScrollFrame).'
 }
-foreach ($Token in @('RedrawActiveFlyoutContents(', 'UpdateWindow(', 'RepositionPaneScroll(', 'RedrawWindow(')) {
-    if ($ScrollPaneBody.Contains($Token)) { throw "ScrollPaneBy must not repaint/move per wheel message: $Token" }
+foreach ($Signature in @('bool QuickSiftApplicationImpl::ScrollPaneBy(', 'bool QuickSiftApplicationImpl::ScrollPaneTo(',
+        'void QuickSiftApplicationImpl::BeginPaneScrollMotion(')) {
+    $Body = Remove-CppComments (Get-FunctionBody $ControlsPaintText $Signature)
+    foreach ($Token in @('RedrawActiveFlyoutContents(', 'UpdateWindow(', 'RepositionPaneScroll(', 'RedrawWindow(')) {
+        if ($Body.Contains($Token)) { throw "$Signature must not repaint/move per wheel message: $Token" }
+    }
 }
 $RequestScrollBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::RequestPaneScrollFrame(')
 foreach ($Token in @('pane::GateScrollApply(', 'ID_TIMER_PANE_SCROLL_FRAME', 'kPaneScrollFrameMs', 'ApplyPaneScrollFrame()')) {
@@ -1174,6 +1188,106 @@ if (-not (Read-SourceText 'src\ui\framework\ui_offscreen_surface.h').Contains('O
     throw 'ui_offscreen_surface.h must exist and be listed in CMakeLists.txt.'
 }
 [void](Read-SourceText 'scripts\checks\sidebar_paint_checks.cpp')
+
+# 0.9.6.0 hover flicker + smooth pane scroll: hover and scroll paths never erase (no
+# RDW_ERASE / InvalidateRect(..., TRUE)), owner-draw controls suppress WM_ERASEBKGND, a
+# button repaints only on a real hover change, every parent-surface button/checkbox
+# paint is composed off-screen and presented in one BitBlt, and the pane scroll eases on
+# the shared 16 ms frame timer, which stops once settled (instant with reduced motion,
+# 1:1 for precision touchpads). Mirrors verify_hover_and_smooth_scroll_contracts.
+$FrameworkCppText = Read-SourceText 'src\ui\framework\macos_ui_framework.cpp'
+$ChromeMessagesText = Read-SourceText 'src\ui\main_window_chrome_and_messages.cpp'
+$HoverPaths = @(
+    @($FrameworkCppText, 'LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc('),
+    @($FrameworkCppText, 'LRESULT CALLBACK MacOsUiFramework::OwnerDrawStaticSubclassProc('),
+    @($FrameworkCppText, 'void MacOsUiFramework::SetButtonHover('),
+    @($FrameworkCppText, 'animation::SurfaceMask MacOsUiFramework::TickAnimations('),
+    @($ChromeMessagesText, 'void QuickSiftApplicationImpl::UpdateTrafficHover('),
+    @($ChromeMessagesText, 'void QuickSiftApplicationImpl::InvalidateTrafficLights('),
+    @($ChromeMessagesText, 'LRESULT QuickSiftApplicationImpl::OnTitleMouseMove('),
+    @($ChromeMessagesText, 'LRESULT CALLBACK QuickSiftApplicationImpl::TitleOverlaySubclassProcImpl('),
+    @($ControlsPaintText, 'LRESULT CALLBACK QuickSiftApplicationImpl::LibraryListSubclassProc('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::ComposePaneAfterScroll('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::OnPaneScrollFrameTimer('),
+    @($ControlsPaintText, 'void QuickSiftApplicationImpl::BeginPaneScrollMotion('))
+foreach ($HoverPath in $HoverPaths) {
+    $Body = Remove-CppComments (Get-FunctionBody $HoverPath[0] $HoverPath[1])
+    if ([regex]::IsMatch($Body, 'RDW_ERASE\b')) { throw "Hover/scroll path must not erase (RDW_ERASE): $($HoverPath[1])" }
+    if ([regex]::IsMatch($Body, 'InvalidateRect\s*\([^;]*\bTRUE\s*\)')) {
+        throw "Hover/scroll path must not erase (InvalidateRect(..., TRUE)): $($HoverPath[1])"
+    }
+}
+$EraseSuppressedProcs = @(
+    @($FrameworkCppText, 'LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc('),
+    @($FrameworkCppText, 'LRESULT CALLBACK MacOsUiFramework::OwnerDrawStaticSubclassProc('),
+    @($ControlsPaintText, 'LRESULT CALLBACK QuickSiftApplicationImpl::LibraryListSubclassProc('),
+    @($ChromeMessagesText, 'LRESULT CALLBACK QuickSiftApplicationImpl::TitleOverlaySubclassProcImpl('))
+foreach ($Proc in $EraseSuppressedProcs) {
+    $Body = Remove-CppComments (Get-FunctionBody $Proc[0] $Proc[1])
+    if (-not [regex]::IsMatch($Body, 'case\s+WM_ERASEBKGND\s*:\s*return\s+1\s*;')) {
+        throw "Owner-drawn control must handle WM_ERASEBKGND (return 1): $($Proc[1])"
+    }
+}
+$ButtonProcBody = Remove-CppComments (Get-FunctionBody $FrameworkCppText 'LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc(')
+if ([regex]::Matches($ButtonProcBody, 'hover::Transition\(').Count -lt 2) {
+    throw 'ButtonSubclassProc must repaint only on a real hover change (core::hover::Transition on enter and leave).'
+}
+foreach ($Pair in @(@('bool MacOsUiFramework::PaintButton(', 'PaintButtonLayers('),
+        @('void MacOsUiFramework::PaintCheckbox(', 'PaintCheckboxLayers('))) {
+    $Body = Remove-CppComments (Get-FunctionBody $GdiText $Pair[0])
+    $First = $Body.IndexOf('PaintBuffered(')
+    if (-not $Body.Contains('paintSurface_.InUse()') -or $First -lt 0 -or $First -gt $Body.IndexOf($Pair[1])) {
+        throw "$($Pair[0]) must compose off-screen (PaintBuffered) before drawing layers to the screen DC."
+    }
+    if ($Body.Contains('Gdiplus::') -or $Body.Contains('CreateSolidBrush(')) {
+        throw "$($Pair[0]) must only choose the target; the layers live in $($Pair[1])"
+    }
+}
+$TrafficBody = Remove-CppComments (Get-FunctionBody $ChromeMessagesText 'void QuickSiftApplicationImpl::UpdateTrafficHover(')
+if (-not $TrafficBody.Contains('InvalidateTrafficLights()') -or $TrafficBody.Contains('InvalidateTitleBar()')) {
+    throw 'A traffic-light hover change must repaint only the lights (InvalidateTrafficLights).'
+}
+if ((Remove-CppComments $ControlsPaintText).Contains('ScrollWindowEx(')) {
+    throw 'The pane must not scroll with ScrollWindowEx (children carry position-dependent frost slices).'
+}
+$ScrollTimerBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::OnPaneScrollFrameTimer(')
+foreach ($Token in @('StepPaneSmoothScroll(', 'KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)', 'kPaneScrollFrameMs',
+        'ApplyPaneScrollFrame()', 'StopPaneSmoothScroll()')) {
+    if (-not $ScrollTimerBody.Contains($Token)) {
+        throw "OnPaneScrollFrameTimer must step the ease on the frame timer and stop it once settled: $Token"
+    }
+}
+$SmoothStepBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'int QuickSiftApplicationImpl::StepPaneSmoothScroll(')
+foreach ($Token in @('pane::StepSmoothScroll(', 'kPaneSmoothScrollTimeConstantMs', 'kPaneSmoothScrollSettlePx',
+        'kPaneSmoothScrollMaxStepMs')) {
+    if (-not $SmoothStepBody.Contains($Token)) { throw "StepPaneSmoothScroll must use the core model and named constants: $Token" }
+}
+if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::PaneSmoothScrollEnabled(')).Contains('CurrentVisualEffects().Animate()')) {
+    throw 'Smooth pane scroll must honour reduced motion (CurrentVisualEffects().Animate()).'
+}
+$PaneWheelBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSiftApplicationImpl::HandlePaneWheel(')
+foreach ($Token in @('pane::IsPreciseWheel(', 'PaneScrollMotion::Direct', 'pane::TakeWheelPixels(')) {
+    if (-not $PaneWheelBody.Contains($Token)) { throw "HandlePaneWheel must pass precision-touchpad deltas through 1:1: $Token" }
+}
+if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::SetActiveFlyout(')).Contains('StopPaneSmoothScroll()')) {
+    throw 'A tab switch / pane close must stop the running ease (StopPaneSmoothScroll).'
+}
+if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::RepositionPaneScroll(')).Contains('pane::ClampSmooth(')) {
+    throw 'RepositionPaneScroll must keep a running ease inside the clamps (ClampSmooth).'
+}
+$MetricsText = Read-SourceText 'src\ui\ui_layout_metrics.h'
+foreach ($Token in @('kPaneSmoothScrollTimeConstantMs', 'kPaneSmoothScrollSettlePx', 'kPaneSmoothScrollMaxStepMs',
+        'kPaneSmoothScrollPrecisionHoldMs', 'kTrafficLightRepaintMarginDip')) {
+    if (-not [regex]::IsMatch($MetricsText, "inline constexpr[^;\n]*\b$Token\b")) {
+        throw "Named smooth-scroll / hover constant missing from ui_layout_metrics.h: $Token"
+    }
+}
+$SmoothCorePortable = Remove-CppComments (Read-SourceText 'src\core\smooth_scroll_policy.h')
+if ([regex]::IsMatch($SmoothCorePortable, '#\s*include\s*<windows\.h>|\bHWND\b|std::vector|std::function|\bnew\b')) {
+    throw 'core/smooth_scroll_policy.h must stay portable and allocation-free.'
+}
+if (-not $CMakeText.Contains('src/core/smooth_scroll_policy.h')) { throw 'CMake does not list src/core/smooth_scroll_policy.h' }
+[void](Read-SourceText 'scripts\checks\smooth_scroll_checks.cpp')
 
 # 0.9.5.0 round 19: app-owned worker threads (ratings, batch, search, deferred startup)
 # carry a shutdown token, wake the UI only through PostFromWorker, and are all joined by

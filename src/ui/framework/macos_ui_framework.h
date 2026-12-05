@@ -379,7 +379,11 @@ public:
         bool redraw = true) const noexcept;
 
     // Returns true when the caption did not fit and was drawn with an ellipsis
-    // (callers show the full text in a tooltip).
+    // (callers show the full text in a tooltip). With presentation.parentSurface set
+    // (the button paints its whole rect) every layer is composed off-screen in the
+    // reused paintSurface_ and lands in ONE BitBlt: drawing the layers straight to
+    // the screen DC on every hover-fade frame was the visible hover flicker. Without
+    // it (a caller-owned buffer, e.g. the pane frost) the layers go to `dc` directly.
     bool PaintButton(HDC dc, const RECT& rect, const ButtonPresentation& presentation,
         const ThemePalette& palette, UINT dpi, HFONT normalFont, HFONT semiboldFont) const;
     // Palette-coloured, DPI-scaled tooltip (call again on theme / DPI / font change).
@@ -577,6 +581,12 @@ public:
     static void PaintChevron(HDC dc, const RECT& rect, COLORREF color, UINT dpi);
 
 private:
+    // The PaintButton / PaintCheckbox layers on an already chosen target DC.
+    bool PaintButtonLayers(HDC dc, const RECT& rect, const ButtonPresentation& presentation,
+        const ThemePalette& palette, UINT dpi, HFONT normalFont, HFONT semiboldFont) const;
+    void PaintCheckboxLayers(HDC dc, const RECT& rect, std::wstring_view text, bool checked,
+        bool hot, bool focused, bool disabled, const ThemePalette& palette, UINT dpi,
+        HFONT font, COLORREF parentSurface) const;
     struct PopupRuntime;
 
     static LRESULT CALLBACK ButtonSubclassProc(HWND window, UINT message,

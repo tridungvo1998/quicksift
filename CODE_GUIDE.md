@@ -131,7 +131,8 @@ Start with the first matching row.
 | Write-lane failure classification and lock-resolution retry | `src/core/write_retry_policy.h`; UI side `src/ui/metadata_write_lane_controller.cpp` |
 | "What is QuickSift waiting for?" text model | `src/core/blocking_wait.h`; dialog in `src/ui/blocking_wait_controller.cpp` |
 | Performance HUD text model | `src/core/hud_snapshot.h` |
-| Left-pane scroll geometry, wheel-scroll frame gate and scroll repaint rect, and caption-fit (truncation) test | `src/core/pane_scroll_policy.h` (`core::pane`, `core::caption::Truncated`) |
+| Left-pane scroll geometry, wheel-scroll frame gate and scroll repaint rect, caption-fit (truncation) test, and the hover repaint rule | `src/core/pane_scroll_policy.h` (`core::pane`, `core::caption::Truncated`, `core::hover::Transition`) |
+| Smooth left-pane scroll (eased target, clamps, settling, precision-touchpad pass-through, reduced motion) | `src/core/smooth_scroll_policy.h` (`core::pane::SmoothScroll`); constants `kPaneSmoothScroll*` in `src/ui/ui_layout_metrics.h` |
 | Left-pane timing records (`[Pane]` / `[Startup]` lines) | `src/core/pane_timing.h` |
 | Early theme value shared by the pre-window read and `LoadSession` | `src/core/presentation_settings.h` |
 | Debug lock-order ranks | `src/core/lock_order.h` |
@@ -774,13 +775,33 @@ These conventions were added in 0.9.5.0 rounds 19 and 20. Both `scripts/verify-s
 - **Build failure help (round 20)** as in §4.1. Each build script dot-sources `build-failure-help.ps1` and has a trap that calls `Write-QuickSiftFailure` and exits 1. The `.cmd` wrappers keep `%ERRORLEVEL%` and explain a missing PowerShell (exit 9009).
 - **Layout constants.** The left-pane section layouts, the status bar, `OnGetMinMaxInfo` and the document-window chrome take DIPs from `ui_layout_constants.h`.
 - **Sidebar paint (0.9.6.0 lag fix).** Both verifiers enforce these rules for the left pane:
-  - `ScrollPaneBy` only stores the clamped offset and calls `RequestPaneScrollFrame`. Child moves and the one compose run at most once per `kPaneScrollFrameMs` (`core::pane::GateScrollApply`): at once when a frame has passed, otherwise from the one-shot `ID_TIMER_PANE_SCROLL_FRAME` flush.
+  - `ScrollPaneBy` only updates the clamped smooth-scroll model and stores its whole-pixel offset. It then calls `RequestPaneScrollFrame` through `BeginPaneScrollMotion`. Child moves and the one compose run at most once per `kPaneScrollFrameMs` (`core::pane::GateScrollApply`): at once when a frame has passed, otherwise from the `ID_TIMER_PANE_SCROLL_FRAME` flush. That same timer steps a running glide and stops once it settles.
   - `ComposePaneAfterScroll` invalidates only the viewport plus the scrollbar gutter (`core::pane::ScrollRepaintRect`) and the shown children. It never touches the tabs or the z-order and never calls `RedrawActiveFlyoutContents`, which stays for layout and tab switches.
   - `RepositionPaneScroll` repaints under a moved child only where it could have drawn (`core::pane::PaintConfinedToViewport`). A child clipped to, or fully inside, the viewport never invalidates the main window.
   - `LayoutLeftPaneAnimationFrame` re-raises content and repaints the tabs only when `PlaceLeftPaneBackdrop` reports a restack or show.
   - `DrawFlyoutBackdrop` caches its base layer by `PaneBackdropPaintKey` (size, radius, raised, grip ease, palette, DPI, glass, frost generation and source, surface generation). Each paint blits only the clip box, with the scrollbar composed in a reused buffer.
   - `PaintBuffered`, and therefore `PaintItemBuffered`, paints into the framework's reused `OffscreenSurface` and falls back to a one-shot buffer only when nested or out of resources. The sidebar paint paths create no GDI surfaces and do no file or database I/O. The library item paint uses `libraryNames_` and a reused `MenuItem`.
   - `frost::Build` rounds through `frost::ToChannelByte`, which gives the same results as `clamp(lround(v), 0, 255)` (checked by `sidebar_paint_checks`).
+- **Hover flicker and smooth pane scroll (0.9.6.0).** Both verifiers enforce:
+  - **No erasing in hover and scroll paths:**
+    - The hover and scroll paths never erase: no `RDW_ERASE` and no `InvalidateRect(..., TRUE)`. These paths are the button subclass, the owner-draw static subclass, `SetButtonHover`, `TickAnimations`, the traffic-light hover, the title overlay, the library list subclass, `ComposePaneAfterScroll`, `OnPaneScrollFrameTimer` and `BeginPaneScrollMotion`.
+    - The button, static, library list and title overlay subclasses return 1 for `WM_ERASEBKGND`.
+  - **Repaint only on a hover change:**
+    - `ButtonSubclassProc` repaints on enter and leave only through `core::hover::Transition`.
+    - `UpdateTrafficHover` repaints only the lights (`InvalidateTrafficLights`, margin `kTrafficLightRepaintMarginDip`).
+  - **One copy to the screen per button paint:**
+    - `PaintButton` and `PaintCheckbox` only choose the target DC. With a parent surface they compose in `PaintBuffered` (the reused `paintSurface_`, one BitBlt) before the layers in `PaintButtonLayers` / `PaintCheckboxLayers` run.
+    - The lambda captures a single pointer, which fits `std::function`'s small buffer, so there is no heap allocation per frame.
+    - A caller that already owns a buffer passes no parent surface. The pane frost buffer is the case today.
+  - **Smooth scroll:**
+    - `ScrollPaneBy` goes through `core::pane::SmoothScrollBy` / `ScrollDirectBy`. Those clamp with `ScrollBy`. `BeginPaneScrollMotion` then hands the move to `RequestPaneScrollFrame`. None of these three functions moves or repaints controls itself.
+    - `OnPaneScrollFrameTimer` steps the glide (`StepPaneSmoothScroll` → `core::pane::StepSmoothScroll` with the named `kPaneSmoothScroll*` constants). It re-arms `ID_TIMER_PANE_SCROLL_FRAME` at `kPaneScrollFrameMs` while the glide moves and kills the timer once settled. It also stops the glide when the section changed or the pane closed.
+    - `PaneSmoothScrollEnabled` follows `CurrentVisualEffects().Animate()`. Reduced motion makes scrolling instant.
+    - `HandlePaneWheel` sends precise deltas (`core::pane::IsPreciseWheel`) through `PaneScrollMotion::Direct`.
+    - `SetActiveFlyout` calls `StopPaneSmoothScroll`.
+    - `RepositionPaneScroll` keeps a running glide inside the clamps with `ClampSmooth`.
+    - The pane never uses `ScrollWindowEx`, because every child paints a frost slice that depends on its position, so blitted pixels would be wrong.
+    - `core/smooth_scroll_policy.h` stays portable and allocation-free.
 
 ### Thumbnail viewport priority (2026-08-16)
 

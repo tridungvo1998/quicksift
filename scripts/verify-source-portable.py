@@ -1032,6 +1032,7 @@ def verify(root: Path) -> None:
     verify_pane_frost_and_overlay_contracts(root)
     verify_pane_scroll_paint_contracts(root)
     verify_sidebar_lag_contracts(root)
+    verify_hover_and_smooth_scroll_contracts(root)
     verify_first_pane_paint_contracts(root)
     verify_worker_lifetime_contracts(root)
     verify_diagnostic_retention_contracts(root)
@@ -1230,7 +1231,7 @@ def verify_polish_contracts(root: Path) -> None:
                   "raw_preview_checks.cpp", "search_query_checks.cpp", "jpeg_xmp_checks.cpp",
                   "sidecar_write_checks.cpp", "lifecycle_checks.cpp", "view_load_checks.cpp",
                   "filmstrip_checks.cpp", "xmp_interop_checks.cpp", "keyboard_shortcut_checks.cpp",
-                  "pane_scroll_checks.cpp", "sidebar_paint_checks.cpp"):
+                  "pane_scroll_checks.cpp", "sidebar_paint_checks.cpp", "smooth_scroll_checks.cpp"):
         if not (root / "scripts" / "checks" / check).exists():
             fail(f"portable check program is missing: scripts/checks/{check}")
 
@@ -1431,8 +1432,16 @@ def verify_pane_scroll_paint_contracts(root: Path) -> None:
             fail(f"RepositionPaneScroll must place children from the natural model: {token}")
     if re.search(r"offset\s*!=\s*0\s*\|\|\s*wasClipped", reposition):
         fail("RepositionPaneScroll must not skip moves at offset 0 (Settings clump regression)")
-    if "pane::ScrollBy(" not in strip_cpp(function_body(pane_raw, "bool QuickSiftApplicationImpl::ScrollPaneBy(")):
-        fail("ScrollPaneBy must use the saturating clamp helper")
+    # Smooth scroll: ScrollPaneBy goes through the eased/direct model, whose every
+    # target/position write is the saturating clamp (core/smooth_scroll_policy.h).
+    scroll_by = strip_cpp(function_body(pane_raw, "bool QuickSiftApplicationImpl::ScrollPaneBy("))
+    for token in ("pane::SmoothScrollBy(", "pane::ScrollDirectBy("):
+        if token not in scroll_by:
+            fail(f"ScrollPaneBy must use the clamped smooth-scroll model: {token}")
+    smooth_core = strip_cpp(read(root, "src/core/smooth_scroll_policy.h"))
+    for name in ("inline bool SmoothScrollTo(", "inline bool ScrollDirectBy("):
+        if not re.search(r"(?<![A-Za-z_])ScrollBy\(", function_body(smooth_core, name)):
+            fail(f"smooth scroll {name} must use the saturating clamp helper ScrollBy")
     if "pane::TakeWheelPixels(" not in strip_cpp(function_body(pane_raw, "bool QuickSiftApplicationImpl::HandlePaneWheel(")):
         fail("HandlePaneWheel must accumulate high-resolution wheel deltas")
     if not (root / "scripts/checks/pane_scroll_checks.cpp").exists():
@@ -1473,11 +1482,15 @@ def verify_sidebar_lag_contracts(root: Path) -> None:
     pane = read(root, "src/ui/main_window_controls_layout_and_painting.cpp")
     gdi = read(root, "src/ui/framework/macos_ui_framework_gdi.cpp")
     scroll = strip_cpp(function_body(pane, "bool QuickSiftApplicationImpl::ScrollPaneBy("))
-    if "RequestPaneScrollFrame()" not in scroll:
+    motion = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::BeginPaneScrollMotion("))
+    if "BeginPaneScrollMotion(" not in scroll or "RequestPaneScrollFrame()" not in motion:
         fail("ScrollPaneBy must hand the move + compose to the frame gate (RequestPaneScrollFrame)")
-    for token in ("RedrawActiveFlyoutContents(", "UpdateWindow(", "RepositionPaneScroll(", "RedrawWindow("):
-        if token in scroll:
-            fail(f"ScrollPaneBy must not repaint/move per wheel message: {token}")
+    for signature in ("bool QuickSiftApplicationImpl::ScrollPaneBy(", "bool QuickSiftApplicationImpl::ScrollPaneTo(",
+                      "void QuickSiftApplicationImpl::BeginPaneScrollMotion("):
+        body = strip_cpp(function_body(pane, signature))
+        for token in ("RedrawActiveFlyoutContents(", "UpdateWindow(", "RepositionPaneScroll(", "RedrawWindow("):
+            if token in body:
+                fail(f"{signature.split('::')[1]} must not repaint/move per wheel message: {token}")
     request = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::RequestPaneScrollFrame("))
     for token in ("pane::GateScrollApply(", "ID_TIMER_PANE_SCROLL_FRAME", "kPaneScrollFrameMs", "ApplyPaneScrollFrame()"):
         if token not in request:
@@ -1538,6 +1551,102 @@ def verify_sidebar_lag_contracts(root: Path) -> None:
         fail("ui_offscreen_surface.h must exist and be listed in CMakeLists.txt")
     if not (root / "scripts/checks/sidebar_paint_checks.cpp").exists():
         fail("portable check program is missing: scripts/checks/sidebar_paint_checks.cpp")
+
+
+HOVER_PATHS = (
+    ("src/ui/framework/macos_ui_framework.cpp", "LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc("),
+    ("src/ui/framework/macos_ui_framework.cpp", "LRESULT CALLBACK MacOsUiFramework::OwnerDrawStaticSubclassProc("),
+    ("src/ui/framework/macos_ui_framework.cpp", "void MacOsUiFramework::SetButtonHover("),
+    ("src/ui/framework/macos_ui_framework.cpp", "animation::SurfaceMask MacOsUiFramework::TickAnimations("),
+    ("src/ui/main_window_chrome_and_messages.cpp", "void QuickSiftApplicationImpl::UpdateTrafficHover("),
+    ("src/ui/main_window_chrome_and_messages.cpp", "void QuickSiftApplicationImpl::InvalidateTrafficLights("),
+    ("src/ui/main_window_chrome_and_messages.cpp", "LRESULT QuickSiftApplicationImpl::OnTitleMouseMove("),
+    ("src/ui/main_window_chrome_and_messages.cpp", "LRESULT CALLBACK QuickSiftApplicationImpl::TitleOverlaySubclassProcImpl("),
+    ("src/ui/main_window_controls_layout_and_painting.cpp", "LRESULT CALLBACK QuickSiftApplicationImpl::LibraryListSubclassProc("),
+    ("src/ui/main_window_controls_layout_and_painting.cpp", "void QuickSiftApplicationImpl::ComposePaneAfterScroll("),
+    ("src/ui/main_window_controls_layout_and_painting.cpp", "void QuickSiftApplicationImpl::OnPaneScrollFrameTimer("),
+    ("src/ui/main_window_controls_layout_and_painting.cpp", "void QuickSiftApplicationImpl::BeginPaneScrollMotion("),
+)
+ERASE_SUPPRESSED_PROCS = (
+    ("src/ui/framework/macos_ui_framework.cpp", "LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc("),
+    ("src/ui/framework/macos_ui_framework.cpp", "LRESULT CALLBACK MacOsUiFramework::OwnerDrawStaticSubclassProc("),
+    ("src/ui/main_window_controls_layout_and_painting.cpp", "LRESULT CALLBACK QuickSiftApplicationImpl::LibraryListSubclassProc("),
+    ("src/ui/main_window_chrome_and_messages.cpp", "LRESULT CALLBACK QuickSiftApplicationImpl::TitleOverlaySubclassProcImpl("),
+)
+
+
+def verify_hover_and_smooth_scroll_contracts(root: Path) -> None:
+    """0.9.6.0 hover flicker + smooth pane scroll: hover and scroll paths never erase
+    (no RDW_ERASE / InvalidateRect(..., TRUE)), owner-draw controls suppress
+    WM_ERASEBKGND, a button repaints only on a real hover change, every
+    parent-surface button/checkbox paint is composed off-screen and presented in one
+    BitBlt, and the pane scroll eases on the shared 16 ms frame timer, which stops
+    once settled (instant with reduced motion, 1:1 for precision touchpads)."""
+    for path, signature in HOVER_PATHS:
+        body = strip_cpp(function_body(read(root, path), signature))
+        name = signature.split("::")[1]
+        if re.search(r"RDW_ERASE\b", body):
+            fail(f"hover/scroll path must not erase (RDW_ERASE): {name}")
+        if re.search(r"InvalidateRect\s*\([^;]*\bTRUE\s*\)", body):
+            fail(f"hover/scroll path must not erase (InvalidateRect(..., TRUE)): {name}")
+    for path, signature in ERASE_SUPPRESSED_PROCS:
+        body = strip_cpp(function_body(read(root, path), signature))
+        if not re.search(r"case\s+WM_ERASEBKGND\s*:\s*return\s+1\s*;", body):
+            fail(f"owner-drawn control must handle WM_ERASEBKGND (return 1): {signature.split('::')[1]}")
+    framework = read(root, "src/ui/framework/macos_ui_framework.cpp")
+    button_proc = strip_cpp(function_body(framework, "LRESULT CALLBACK MacOsUiFramework::ButtonSubclassProc("))
+    if button_proc.count("hover::Transition(") < 2:
+        fail("ButtonSubclassProc must repaint only on a real hover change (core::hover::Transition on enter and leave)")
+    gdi = read(root, "src/ui/framework/macos_ui_framework_gdi.cpp")
+    for signature, layers in (("bool MacOsUiFramework::PaintButton(", "PaintButtonLayers("),
+                              ("void MacOsUiFramework::PaintCheckbox(", "PaintCheckboxLayers(")):
+        body = strip_cpp(function_body(gdi, signature))
+        first = body.find("PaintBuffered(")
+        if "paintSurface_.InUse()" not in body or first < 0 or first > body.find(layers):
+            fail(f"{signature.split('::')[1]} must compose off-screen (PaintBuffered) before drawing layers to the screen DC")
+        if "Gdiplus::" in body or "CreateSolidBrush(" in body:
+            fail(f"{signature.split('::')[1]} must only choose the target; the layers live in {layers}")
+    chrome = read(root, "src/ui/main_window_chrome_and_messages.cpp")
+    traffic = strip_cpp(function_body(chrome, "void QuickSiftApplicationImpl::UpdateTrafficHover("))
+    if "InvalidateTrafficLights()" not in traffic or "InvalidateTitleBar()" in traffic:
+        fail("a traffic-light hover change must repaint only the lights (InvalidateTrafficLights)")
+    pane = read(root, "src/ui/main_window_controls_layout_and_painting.cpp")
+    clean_pane = strip_cpp(pane)
+    if "ScrollWindowEx(" in clean_pane:
+        fail("the pane must not scroll with ScrollWindowEx (children carry position-dependent frost slices)")
+    timer = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::OnPaneScrollFrameTimer("))
+    for token in ("StepPaneSmoothScroll(", "KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)", "kPaneScrollFrameMs",
+                  "ApplyPaneScrollFrame()", "StopPaneSmoothScroll()"):
+        if token not in timer:
+            fail(f"OnPaneScrollFrameTimer must step the ease on the frame timer and stop it once settled: {token}")
+    step = strip_cpp(function_body(pane, "int QuickSiftApplicationImpl::StepPaneSmoothScroll("))
+    for token in ("pane::StepSmoothScroll(", "kPaneSmoothScrollTimeConstantMs", "kPaneSmoothScrollSettlePx",
+                  "kPaneSmoothScrollMaxStepMs"):
+        if token not in step:
+            fail(f"StepPaneSmoothScroll must use the core model and named constants: {token}")
+    if "CurrentVisualEffects().Animate()" not in strip_cpp(
+            function_body(pane, "bool QuickSiftApplicationImpl::PaneSmoothScrollEnabled(")):
+        fail("smooth pane scroll must honour reduced motion (CurrentVisualEffects().Animate())")
+    wheel = strip_cpp(function_body(pane, "bool QuickSiftApplicationImpl::HandlePaneWheel("))
+    for token in ("pane::IsPreciseWheel(", "PaneScrollMotion::Direct", "pane::TakeWheelPixels("):
+        if token not in wheel:
+            fail(f"HandlePaneWheel must pass precision-touchpad deltas through 1:1: {token}")
+    if "StopPaneSmoothScroll()" not in strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::SetActiveFlyout(")):
+        fail("a tab switch / pane close must stop the running ease (StopPaneSmoothScroll)")
+    if "pane::ClampSmooth(" not in strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::RepositionPaneScroll(")):
+        fail("RepositionPaneScroll must keep a running ease inside the clamps (ClampSmooth)")
+    metrics = read(root, "src/ui/ui_layout_metrics.h")
+    for token in ("kPaneSmoothScrollTimeConstantMs", "kPaneSmoothScrollSettlePx", "kPaneSmoothScrollMaxStepMs",
+                  "kPaneSmoothScrollPrecisionHoldMs", "kTrafficLightRepaintMarginDip"):
+        if not re.search(rf"inline constexpr[^;\n]*\b{token}\b", metrics):
+            fail(f"named smooth-scroll / hover constant missing from ui_layout_metrics.h: {token}")
+    core = strip_cpp(read(root, "src/core/smooth_scroll_policy.h"))
+    if re.search(r"#\s*include\s*<windows\.h>|\bHWND\b|std::vector|std::function|\bnew\b", core):
+        fail("core/smooth_scroll_policy.h must stay portable and allocation-free")
+    if "src/core/smooth_scroll_policy.h" not in read(root, "CMakeLists.txt"):
+        fail("CMake does not list src/core/smooth_scroll_policy.h")
+    if not (root / "scripts/checks/smooth_scroll_checks.cpp").exists():
+        fail("portable check program is missing: scripts/checks/smooth_scroll_checks.cpp")
 
 
 def verify_first_pane_paint_contracts(root: Path) -> None:

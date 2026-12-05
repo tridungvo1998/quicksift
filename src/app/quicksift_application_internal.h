@@ -195,6 +195,7 @@ private:
     bool IsPointOverTitleControl(POINT clientPoint) const;
 
     void InvalidateTitleBar();
+    void InvalidateTrafficLights();
 
     void UpdateTrafficHover(POINT point);
 
@@ -420,7 +421,19 @@ private:
     // after layout, shifted by the per-tab offset, clipped/hidden to the viewport.
     void ApplyPaneScroll(const RECT& viewport);
     void RepositionPaneScroll();
-    bool ScrollPaneBy(int deltaPx);
+    // Eased: wheel notches, page and keyboard scrolls ease toward an accumulated
+    // target (instant with reduced motion). Direct: precision-touchpad deltas track
+    // 1:1 at once. Both stay clamped to [0, MaxScroll].
+    enum class PaneScrollMotion { Eased, Direct };
+    bool ScrollPaneBy(int deltaPx, PaneScrollMotion motion = PaneScrollMotion::Eased);
+    bool ScrollPaneTo(int targetPx);
+    bool ScrollPanePage(bool down);
+    // Applies the eased/direct model's whole-pixel offset (frame-gated) and keeps
+    // the frame timer running while the ease is still moving.
+    void BeginPaneScrollMotion(bool wasAnimating);
+    int StepPaneSmoothScroll(std::chrono::steady_clock::time_point now);
+    void StopPaneSmoothScroll();
+    [[nodiscard]] bool PaneSmoothScrollEnabled() const;
     // Frame-gated apply of the scroll offset (leading edge, trailing timer flush).
     void RequestPaneScrollFrame();
     void ApplyPaneScrollFrame();

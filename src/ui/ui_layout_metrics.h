@@ -46,6 +46,20 @@ inline constexpr unsigned kPaneScrollFrameMs = tokens::kAnimationFrameMs;
 inline constexpr int kPaneScrollRepaintMarginDip = 1;
 // A slow scroll frame (>= pane_timing::kSlowPaneMs) is logged at most this often.
 inline constexpr int kPaneScrollSlowLogIntervalMs = 1000;
+// Smooth pane scroll (core::pane::SmoothScroll): the drawn offset eases toward the
+// wheel/keyboard target exponentially (no overshoot), position += (target -
+// position) * (1 - exp(-dt / tau)), one step per kPaneScrollFrameMs frame, and
+// snaps once within kPaneSmoothScrollSettlePx. tau = 36 ms settles one 48 px notch
+// in 11 frames (~175 ms) and ten accumulated notches in 16 (~255 ms). A frame later than
+// kPaneSmoothScrollMaxStepMs advances by that much at most (a stall never jumps).
+// Precision-touchpad deltas (not a multiple of WHEEL_DELTA) apply 1:1 at once; for
+// kPaneSmoothScrollPrecisionHoldMs after one, the whole gesture stays direct.
+inline constexpr double kPaneSmoothScrollTimeConstantMs = 36.0;
+inline constexpr double kPaneSmoothScrollSettlePx = 0.5;
+inline constexpr double kPaneSmoothScrollMaxStepMs = 48.0;
+inline constexpr int kPaneSmoothScrollPrecisionHoldMs = 250;
+// Hover repaint of the title-bar traffic lights: their union plus this AA margin.
+inline constexpr int kTrafficLightRepaintMarginDip = 6;
 // Legacy alias kept so older comments/docs still resolve; equals hit-strip width.
 inline constexpr int kAutoHideRailWidthDip = kLeftPaneHitStripDip;
 

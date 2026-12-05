@@ -569,6 +569,7 @@ namespace {
         const bool opening = activeFlyout_ == FlyoutPanel::None && panel != FlyoutPanel::None;
         if (panel != FlyoutPanel::None) lastFlyoutSection_ = panel;
         paneWheel_ = {}; // wheel remainder belongs to the previous section
+        StopPaneSmoothScroll(); // an ease belongs to the previous section: stop where it is
         activeFlyout_ = panel;
         lastFlyoutHover_ = std::chrono::steady_clock::now();
         // Opening: refresh the frost from the canvas under the pane (next canvas frame).
@@ -817,8 +818,13 @@ namespace {
         // DeferWindowPos (SWP_NOREDRAW; the caller composes once afterwards).
         namespace pane = quicksift::core::pane;
         // Positions become current here: any frame-gated scroll apply is satisfied.
+        // A running ease of this section keeps its frame timer (it steps again);
+        // anything else stops it.
         paneScrollApplyPending_ = false;
-        if (paneScrollFlushArmed_) {
+        const bool easing = paneSmooth_.animating && activeFlyout_ != FlyoutPanel::None &&
+            activeFlyout_ == paneScrollPendingPanel_;
+        if (!easing) paneSmooth_.animating = false;
+        if (paneScrollFlushArmed_ && !easing) {
             if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
             paneScrollFlushArmed_ = false;
         }
@@ -829,6 +835,8 @@ namespace {
         const int viewH = viewBottom - viewTop;
         int& offset = paneScrollOffset_[index];
         offset = pane::ClampScroll(offset, paneContentHeight_, viewH);
+        // Content/viewport changed mid-ease: the target and position stay clamped too.
+        if (easing) pane::ClampSmooth(paneSmooth_, paneContentHeight_, viewH);
         constexpr UINT kMoveFlags = SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
         HDWP batch = paneNaturalRects_.empty() ? nullptr :
             BeginDeferWindowPos(static_cast<int>(paneNaturalRects_.size()));
@@ -925,24 +933,103 @@ namespace {
         }
     }
 
-    bool QuickSiftApplicationImpl::ScrollPaneBy(int deltaPx) {
+    bool QuickSiftApplicationImpl::PaneSmoothScrollEnabled() const {
+        // Reduced motion (SPI_GETCLIENTAREAANIMATION off) scrolls instantly.
+        return hwnd_ != nullptr && quicksift::ui::CurrentVisualEffects().Animate();
+    }
+
+    bool QuickSiftApplicationImpl::ScrollPaneBy(int deltaPx, PaneScrollMotion motion) {
+        namespace pane = quicksift::core::pane;
         const auto index = static_cast<std::size_t>(activeFlyout_);
         if (index >= paneScrollOffset_.size() || paneNaturalRects_.empty()) return false;
         const int viewH = static_cast<int>(paneViewport_.bottom - paneViewport_.top);
-        const int before = paneScrollOffset_[index];
-        const int after = quicksift::core::pane::ScrollBy(before, deltaPx, paneContentHeight_, viewH);
-        if (after == before) {
+        const int current = paneScrollOffset_[index];
+        if (activeFlyout_ != paneScrollPendingPanel_) paneSmooth_.animating = false;
+        const bool wasAnimating = paneSmooth_.animating;
+        const bool changed = motion == PaneScrollMotion::Direct
+            ? pane::ScrollDirectBy(paneSmooth_, current, deltaPx, paneContentHeight_, viewH)
+            : pane::SmoothScrollBy(paneSmooth_, current, deltaPx, paneContentHeight_, viewH,
+                PaneSmoothScrollEnabled());
+        if (!changed) {
             paneWheel_ = {}; // at an edge: no stored remainder may fire on the reverse gesture
             return false;
         }
-        paneScrollOffset_[index] = after;
-        quicksift::ui::framework::MacOsUiFramework::HideOverflowTip(nullptr);
-        // 0.9.6.0 sidebar lag fix: this used to RepositionPaneScroll + a full
-        // RedrawActiveFlyoutContents (z-raise every child and tab, then synchronous
-        // UpdateWindow of the backdrop, every child and all six tabs) on EVERY wheel
-        // message. The offset is stored now; the move + compose is frame-gated.
-        RequestPaneScrollFrame();
+        BeginPaneScrollMotion(wasAnimating);
         return true;
+    }
+
+    bool QuickSiftApplicationImpl::ScrollPaneTo(int targetPx) {
+        namespace pane = quicksift::core::pane;
+        const auto index = static_cast<std::size_t>(activeFlyout_);
+        if (index >= paneScrollOffset_.size() || paneNaturalRects_.empty()) return false;
+        const int viewH = static_cast<int>(paneViewport_.bottom - paneViewport_.top);
+        if (activeFlyout_ != paneScrollPendingPanel_) paneSmooth_.animating = false;
+        const bool wasAnimating = paneSmooth_.animating;
+        if (!pane::SmoothScrollTo(paneSmooth_, paneScrollOffset_[index], targetPx, paneContentHeight_, viewH,
+                PaneSmoothScrollEnabled())) return false;
+        BeginPaneScrollMotion(wasAnimating);
+        return true;
+    }
+
+    bool QuickSiftApplicationImpl::ScrollPanePage(bool down) {
+        if (activeFlyout_ == FlyoutPanel::None || paneNaturalRects_.empty() || !leftPaneContentVisible_) return false;
+        const int viewH = static_cast<int>(paneViewport_.bottom - paneViewport_.top);
+        if (quicksift::core::pane::MaxScroll(paneContentHeight_, viewH) <= 0) return false;
+        paneWheel_ = {};
+        ScrollPaneBy(down ? viewH : -viewH);
+        return true; // consumed even at the ends (same as the wheel)
+    }
+
+    void QuickSiftApplicationImpl::BeginPaneScrollMotion(bool wasAnimating) {
+        namespace pane = quicksift::core::pane;
+        const auto index = static_cast<std::size_t>(activeFlyout_);
+        if (index >= paneScrollOffset_.size()) return;
+        quicksift::ui::framework::MacOsUiFramework::HideOverflowTip(nullptr);
+        paneScrollPendingPanel_ = activeFlyout_;
+        const auto now = std::chrono::steady_clock::now();
+        int next = pane::Displayed(paneSmooth_);
+        if (paneSmooth_.animating && !wasAnimating) {
+            // Leading edge: the first eased step happens now, as if one frame had
+            // passed, so a notch starts moving with no added latency. Later notches
+            // only move the target; the running frame timer steps toward it.
+            paneSmoothLastStep_ = now - std::chrono::milliseconds(kPaneScrollFrameMs);
+            next = StepPaneSmoothScroll(now);
+        }
+        if (next != paneScrollOffset_[index]) {
+            paneScrollOffset_[index] = next;
+            // 0.9.6.0 sidebar lag fix: the move + compose is frame-gated (never per
+            // wheel message).
+            RequestPaneScrollFrame();
+        }
+        // Keep the 16 ms frame timer running while the ease moves (one timer; the
+        // trailing flush and the ease share it; an armed flush keeps its shorter
+        // delay and OnPaneScrollFrameTimer re-arms at the frame period or stops it).
+        if (!paneSmooth_.animating) return;
+        if (!paneScrollFlushArmed_ && hwnd_ &&
+            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(kPaneScrollFrameMs), nullptr) != 0) {
+            paneScrollFlushArmed_ = true;
+        }
+        if (!paneScrollFlushArmed_) {
+            // No timer: never strand the content mid-way; land on the target now.
+            pane::SettleAt(paneSmooth_, paneSmooth_.target);
+            if (paneSmooth_.target != paneScrollOffset_[index]) {
+                paneScrollOffset_[index] = paneSmooth_.target;
+                ApplyPaneScrollFrame();
+            }
+        }
+    }
+
+    int QuickSiftApplicationImpl::StepPaneSmoothScroll(std::chrono::steady_clock::time_point now) {
+        const double elapsedMs = std::chrono::duration<double, std::milli>(now - paneSmoothLastStep_).count();
+        paneSmoothLastStep_ = now;
+        return quicksift::core::pane::StepSmoothScroll(paneSmooth_, elapsedMs,
+            kPaneSmoothScrollTimeConstantMs, kPaneSmoothScrollSettlePx, kPaneSmoothScrollMaxStepMs);
+    }
+
+    void QuickSiftApplicationImpl::StopPaneSmoothScroll() {
+        // Stops where the content is drawn (the next input re-syncs from the offset).
+        paneSmooth_.animating = false;
+        paneWheelInput_ = {};
     }
 
     void QuickSiftApplicationImpl::RequestPaneScrollFrame() {
@@ -968,15 +1055,42 @@ namespace {
     }
 
     void QuickSiftApplicationImpl::OnPaneScrollFrameTimer() {
-        if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
-        paneScrollFlushArmed_ = false;
         // A tab switch or close since the wheel message relaid the pane out (or is
         // animating it away): the stored offset is already applied or moot, and
         // moving the closing section's children would make them jump.
-        const bool current = paneScrollApplyPending_ && activeFlyout_ != FlyoutPanel::None &&
+        const bool current = activeFlyout_ != FlyoutPanel::None &&
             activeFlyout_ == paneScrollPendingPanel_ && leftPaneContentVisible_;
+        const auto index = static_cast<std::size_t>(activeFlyout_);
+        bool apply = paneScrollApplyPending_ && current;
         paneScrollApplyPending_ = false;
-        if (current) ApplyPaneScrollFrame();
+        if (!current || index >= paneScrollOffset_.size()) {
+            StopPaneSmoothScroll();
+        } else if (paneSmooth_.animating) {
+            // One eased step per frame (time-based, so timer jitter does not change
+            // the curve); whole-pixel offsets only, applied with the usual compose.
+            const int next = StepPaneSmoothScroll(std::chrono::steady_clock::now());
+            if (next != paneScrollOffset_[index]) {
+                paneScrollOffset_[index] = next;
+                apply = true;
+            }
+        }
+        if (apply) ApplyPaneScrollFrame();
+        if (paneSmooth_.animating && current && hwnd_ &&
+            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(kPaneScrollFrameMs), nullptr) != 0) {
+            paneScrollFlushArmed_ = true;
+            return;
+        }
+        // Settled (or nothing left to do): the frame timer stops.
+        if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+        paneScrollFlushArmed_ = false;
+        if (paneSmooth_.animating && current && index < paneScrollOffset_.size()) {
+            // Could not re-arm: land on the target instead of stopping half-way.
+            quicksift::core::pane::SettleAt(paneSmooth_, paneSmooth_.target);
+            if (paneSmooth_.target != paneScrollOffset_[index]) {
+                paneScrollOffset_[index] = paneSmooth_.target;
+                ApplyPaneScrollFrame();
+            }
+        }
     }
 
     void QuickSiftApplicationImpl::ApplyPaneScrollFrame() {
@@ -1043,14 +1157,20 @@ namespace {
         UINT lines = pane::kDefaultWheelLines;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        // Whole notches ease toward an accumulated target; precision-touchpad deltas
+        // (not a multiple of WHEEL_DELTA, and the rest of that gesture) track 1:1.
+        const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const bool precise = pane::IsPreciseWheel(paneWheelInput_, delta, nowMs, kPaneSmoothScrollPrecisionHoldMs);
+        const PaneScrollMotion motion = precise ? PaneScrollMotion::Direct : PaneScrollMotion::Eased;
         if (lines == WHEEL_PAGESCROLL) {
             paneWheel_ = {};
-            if (delta != 0) ScrollPaneBy(delta > 0 ? -viewH : viewH);
+            if (delta != 0) ScrollPaneBy(delta > 0 ? -viewH : viewH, motion);
             return true;
         }
         const int step = pane::TakeWheelPixels(paneWheel_, delta, DipToPx(pane::kWheelLinePixelsDip),
             static_cast<int>(lines));
-        if (step != 0) ScrollPaneBy(step);
+        if (step != 0) ScrollPaneBy(step, motion);
         return true; // consumed even at the ends: the canvas must not scroll under the pane
     }
 
@@ -1062,9 +1182,14 @@ namespace {
             const int viewH = static_cast<int>(paneViewport_.bottom - paneViewport_.top);
             const int top = static_cast<int>(natural.top - paneViewport_.top);
             const int bottom = static_cast<int>(natural.bottom - paneViewport_.top);
-            const int target = quicksift::core::pane::ScrollIntoView(paneScrollOffset_[index], top, bottom,
+            // Measured from where an ease is heading, so focus moves during a scroll
+            // do not fight it; eased like the wheel (instant with reduced motion).
+            if (activeFlyout_ != paneScrollPendingPanel_) paneSmooth_.animating = false;
+            quicksift::core::pane::SyncToOffset(paneSmooth_, paneScrollOffset_[index]);
+            const int from = paneSmooth_.target;
+            const int target = quicksift::core::pane::ScrollIntoView(from, top, bottom,
                 paneContentHeight_, viewH, DipToPx(6));
-            if (target != paneScrollOffset_[index]) ScrollPaneBy(target - paneScrollOffset_[index]);
+            if (target != from) ScrollPaneTo(target);
             return;
         }
     }
@@ -2414,7 +2539,7 @@ namespace {
                 RECT hotRect = self->LibraryListThumbRect(hwnd);
                 InflateRect(&hotRect, self->DipToPx(4), 0);
                 const bool hot = !IsRectEmpty(&hotRect) && PtInRect(&hotRect, point);
-                if (hot != self->treeScrollbarHot_) {
+                if (quicksift::core::hover::NeedsRepaint(self->treeScrollbarHot_, hot)) {
                     self->treeScrollbarHot_ = hot;
                     if (hot) {
                         TRACKMOUSEEVENT track{ sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
@@ -2426,12 +2551,14 @@ namespace {
             const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
             const int index = LOWORD(hit);
             const bool outside = HIWORD(hit) != 0;
-            std::wstring tip;
+            // Compared in place: a pointer move over the same row copies nothing.
+            const std::wstring* tip = nullptr;
             if (!outside && index >= 0 && index < static_cast<int>(self->libraryPaths_.size())) {
-                tip = self->libraryPaths_[index];
+                tip = &self->libraryPaths_[index];
             }
-            if (tip != self->libraryTooltipText_) {
-                self->libraryTooltipText_ = std::move(tip);
+            if (tip ? *tip != self->libraryTooltipText_ : !self->libraryTooltipText_.empty()) {
+                if (tip) self->libraryTooltipText_.assign(*tip);
+                else self->libraryTooltipText_.clear();
                 if (self->libraryTooltip_) {
                     TOOLINFOW tool{ sizeof(TOOLINFOW) };
                     tool.uFlags = TTF_SUBCLASS;

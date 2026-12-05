@@ -49,6 +49,23 @@ The other deterministic check programs in `scripts/checks/` follow the same rule
   - The scroll repaint rect: viewport plus scrollbar gutter, never the tab column.
   - The rule that a child clipped to, or fully inside, the viewport never repaints the main window.
   - `frost::ToChannelByte`, which must equal `clamp(lround(v), 0, 255)` near every rounding boundary and on 4 million samples, including NaN and ±inf.
+- `smooth_scroll_checks.cpp` (0.9.6.0 hover flicker and smooth pane scroll) covers:
+  - Smooth scroll (`core/smooth_scroll_policy.h`, constants in `ui/ui_layout_metrics.h`):
+    - Convergence. One notch settles exactly in 5–14 frames and ten notches within 20.
+    - Every frame is monotonic toward the target, never passes it and stays inside [0, MaxScroll], in both directions.
+    - Huge wheel deltas clamp to the edges.
+    - A notch at the top or bottom changes nothing (the Settings over-scroll invariant).
+    - Content that shrinks during a glide re-clamps both ends.
+    - Settling: the glide stops (the frame timer can stop) and further frames change nothing.
+    - Accumulation: notches during a glide add to the target without moving the drawn position. A reversed notch retargets with no jump.
+    - Re-sync after an outside offset change.
+  - Reduced motion is instant, including when it is turned on mid-glide.
+  - Precision touchpad deltas apply 1:1 and immediately, and clamp at both edges. During a glide they shift both ends.
+  - The precise-wheel classifier: sub-notch deltas, the 250 ms gesture hold, and a clock that steps back.
+  - DPI scaling of the notch step: 48, 60, 72 and 96 px at 100, 125, 150 and 200%. Settling frames are DPI-independent.
+  - Time-based stepping. Two 8 ms frames equal one 16 ms frame, so timer jitter does not change the curve. A stalled frame is capped at `kPaneSmoothScrollMaxStepMs`.
+  - Offsets are whole pixels. The first frame moves about a third of a notch.
+  - The hover repaint rule (`core::hover::Transition`): 50 moves inside a button, then a leave and a stale second leave, give exactly 2 repaints.
 - `lifecycle_checks.cpp`: the worker shutdown token (`core/worker_lifetime.h`), the 7-day diagnostic-file retention decisions (`core/log_retention.h`), the shared log-and-continue helper (`core/log_and_continue.h`: message format, per-site rate limiting and suppressed counts, and that it never throws, even from a throwing sink), and the previous-session log browser policy (`core/session_log_browser.h`: current session, reparse points, folders and foreign names excluded; newest first; the 60-entry cap; size labels; the 2 MiB tail plan; BOM and partial-line skipping; path-like names rejected).
 - `view_load_checks.cpp`: the Single View load rules (`core/view_load_policy.h`: decode cap bounded by the device's maximum bitmap edge, the satisfiable edge, no RAW full re-request once the exact bucket holds a full-quality result, view-lane decodes free of the pan/zoom interaction epoch, a stale running view job never absorbing a new request, the stall-watchdog timing) and decode-budget liveness (oversized reservation admitted after the drain, a cancelled waiter returns with no permit/byte leak, `ShrinkTo`).
 - `filmstrip_checks.cpp`: the Single View filmstrip rules (`core/filmstrip_policy.h`: window centring and clamping for empty / 1-image folders, the ends, fast stepping and a filtered-out current image; band and cell hit-testing edges, including the background below the last cell; the image width reserved while the strip is open; toggle placement left of the open strip at 100% and 200% DPI; wheel stepping with precision-wheel accumulation; the grid thumbnail target; the one-thumbnail cap while the image on screen decodes; round 23: the fade target and logical hit-testing, the decode window with its margin and the drop rule for cells that scrolled out, badge sizing, and the blurry-photo outline colours (contrast against both themes' card surfaces) and dash pattern from `core/blur_outline_policy.h`).

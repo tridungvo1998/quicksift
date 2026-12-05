@@ -39,6 +39,22 @@
   - **Rebuilding the frosted background was slow.** It is now about 40% faster (7.2 → 4.3 ms at 100% scaling, 30.1 → 18.7 ms at 200%, measured on the build host) and gives exactly the same pixels.
   - **Drawing library folder names allocated memory for every row.** Names are now computed once when the list is filled.
 
+### Fixed: button hover flicker; smooth pane scrolling
+
+- **Buttons no longer flicker while the pointer moves over them.** These were the causes:
+  - **Most buttons drew straight to the screen in layers.** Title bar, toolbar, filter, document window and dialog buttons and checkboxes drew their corner fill, shadow, fill, sheen, border and caption one after another onto the screen. The hover highlight fades over about 120 ms, about eight repaints, so each repaint showed its layers one at a time. Left-pane buttons were already composed off-screen. `PaintButton` and `PaintCheckbox` now compose every control that paints its own background in the framework's reused off-screen surface and copy it to the screen in one step, with no allocation per frame. Left-pane buttons still draw into the pane's frosted buffer.
+  - **Hovering a title-bar traffic light repainted the whole title bar.** Only the three lights, plus a small margin for their glow, are repainted now.
+  - **Buttons and the library scrollbar thumb repaint only when their hover state really changes** (`core::hover::Transition`). A leave message for a button that was already cleared (hidden or disabled) no longer restarts the fade or repaints it. Moving over a library row no longer copies its path on every mouse move.
+  - Unchanged: hover and scroll repaints never erase first. Owner-drawn buttons, statics, the library list and the title overlay still suppress `WM_ERASEBKGND`. The hover fade still runs on the shared animation timer only while it is moving, and it is instant when Windows animations are off.
+- **The left pane scrolls smoothly, Settings included** (`core/smooth_scroll_policy.h`).
+  - **Wheel notches glide.** The pane eases toward the target with no overshoot: each frame it covers part of the remaining distance (time constant 36 ms). One notch (48 px at 100%) settles in 11 frames (about 175 ms) and moves about a third of the way in the first frame, so it starts with no added delay. Notches that arrive during the glide add to the target, so a fast spin travels the full distance.
+  - **The pane never scrolls past its top or bottom.** The target is always clamped, which keeps the earlier Settings over-scroll fix in place.
+  - **A precision touchpad follows your fingers 1:1 with no easing.** QuickSift recognises it by wheel deltas that are not whole notches. For 250 ms after one, the whole gesture stays direct.
+  - **With Windows animations turned off, scrolling is instant.**
+  - **PageUp/PageDown page through the pane** while a pane button has keyboard focus. Tab still scrolls the focused button into view, now with the same glide. Home/End keep their global first/last-photo meaning.
+  - **The glide runs on the existing 16 ms pane scroll frame timer, which stops once the glide settles.** A tab switch or pane close stops it where it is.
+  - Each frame still moves the controls in one batch and does one repaint of the content area, scrollbar and moved controls, in whole pixels with no allocation. A frame that arrives late advances at most 48 ms of the curve, so a stall never makes the pane jump.
+
 ### Responsiveness and cache maintenance
 
 - Failed-decoder Windows Shell previews no longer run handlers during painting. A low-priority, bounded child process provides fallback pixels; an unresponsive handler is stopped after 5 seconds without holding up normal app shutdown. Failed requests are cached for 30 seconds, and file/catalog identity or thumbnail size changes invalidate the entry. Fallbacks are capped at 1024 pixels and 32 MiB of GPU surfaces.
