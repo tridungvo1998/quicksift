@@ -10,6 +10,8 @@
 #include "core/pane_scroll_policy.h"
 #include "core/smooth_scroll_policy.h"
 #include "core/pane_timing.h"
+#include "core/left_pane_motion_policy.h"
+#include "ui/framework/frame_pacer.h"
 
 namespace quicksift::app::state {
 
@@ -21,6 +23,11 @@ struct PaneState {
     int leftPaneBackdropLastW_ = -1;
     int leftPaneBackdropLastH_ = -1;
     int leftPaneBackdropLastRadiusDip_ = -1;
+    // Last placed backdrop rect (main client): a move invalidates what it uncovered
+    // (core::pane_motion::ExposedByMove). Uncovered canvas (flip-model swap chain,
+    // shown by DWM from its last frame) gets one canvas frame once the motion ends.
+    RECT leftPaneBackdropLastRect_{};
+    bool leftPaneCanvasExposed_ = false;
     // Left-pane frost (ui_frost): dirty on open/resize/theme; built from a canvas
     // read-back; the DIB itself lives in the framework (SetPaneFrost).
     bool leftPaneFrostDirty_ = true;
@@ -75,6 +82,32 @@ struct PaneState {
     RECT paneViewport_{};
     std::vector<std::pair<HWND, RECT>> paneNaturalRects_;
     std::vector<HWND> paneClippedChildren_;
+    // Where each shown scrollable child could have painted before this layout pass
+    // (its viewport-confined rect); a fresh placement at the natural rect never
+    // painted (SWP_NOREDRAW), so only these may need a parent repaint.
+    std::vector<std::pair<HWND, RECT>> panePaintedBeforeLayout_;
+    // Window-region cache for pane children (PlacePaneChild skips SetWindowRgn when
+    // the shape is unchanged; a scroll clip region forgets the entry).
+    std::vector<std::pair<HWND, quicksift::core::pane_motion::RegionShape>> paneRegionShapes_;
+    // Tab hover intent (core::pane_motion::DecideTabHover) and section-switch work.
+    quicksift::core::pane_motion::TabHoverIntent paneTabHover_{};
+    quicksift::core::pane_motion::SwitchWork paneWork_{};
+    bool flyoutTabsChangedThisLayout_ = false; // a tab was shown, moved or resized
+    FlyoutPanel paneComposedFlyout_ = FlyoutPanel::None; // active section of the last compose
+    double paneTabHoverWaitMs_ = 0.0; // hover-intent wait before the current switch
+    std::chrono::steady_clock::time_point paneTabSwitchLoggedAt_{};
+    bool paneTabSwitchEverLogged_ = false;
+    // Scroll frame pacing (ui::framework::FramePacer, WM_APP_PANE_FRAME) and the
+    // per-glide pane_scroll_stats line.
+    quicksift::ui::framework::FramePacer paneFramePacer_;
+    quicksift::core::pane_motion::FrameStats paneScrollStats_{};
+    std::chrono::steady_clock::time_point paneScrollStatsStart_{};
+    std::chrono::steady_clock::time_point paneScrollStatsLoggedAt_{};
+    bool paneScrollStatsEverLogged_ = false;
+    std::chrono::steady_clock::time_point paneScrollPrevFrame_{};
+    bool paneScrollHavePrevFrame_ = false;
+    int paneScrollFrameMoved_ = 0;   // children moved by the last RepositionPaneScroll
+    int paneScrollFramePainted_ = 0; // children painted by the last scroll compose
     // Remembered section restored when the left hit-strip reopens the pane.
     FlyoutPanel lastFlyoutSection_ = FlyoutPanel::Folders;
     bool menuOpen_ = false;

@@ -96,6 +96,7 @@ void QuickSiftApplicationImpl::StopAllWorkersForTeardown() noexcept {
     //    post returns). 2. Every worker sees its stop/cancel flag. 3. Join all,
     //    so none can touch a member after this returns.
     workerLifetime_.Revoke();
+    paneFramePacer_.Shutdown(); // idempotent: the pane frame pacer posts nothing after this
     if (workersStoppedForTeardown_) return;
     workersStoppedForTeardown_ = true;
     const auto started = std::chrono::steady_clock::now();
@@ -164,7 +165,7 @@ void QuickSiftApplicationImpl::StopAllWorkersForTeardown() noexcept {
         StartUiTimer(ID_TIMER_CACHE_FLUSH, 5000, L"cache-flush");
         StartUiTimer(ID_TIMER_BACKGROUND_ANALYSIS, 1200, L"background-analysis");
         StartUiTimer(ID_TIMER_LOG_PERFORMANCE, 5000, L"performance logging");
-        // Idle cadence; UpdateAnimations switches to kAnimationFrameMs only while a
+        // Idle cadence; UpdateAnimations switches to kAnimationTimerRequestMs only while a
         // chrome animation is in flight (same timer id, no extra timers).
         animationTimerIntervalMs_ = quicksift::ui::tokens::kIdlePollMs;
         StartUiTimer(ID_TIMER_ANIMATION, animationTimerIntervalMs_, L"UI animation");
@@ -357,7 +358,9 @@ void QuickSiftApplicationImpl::StopAllWorkersForTeardown() noexcept {
         // work, back to the idle poll (focus / search demand / toast hold / lost-wake
         // backstop) as soon as every value sits exactly on its target.
         namespace tokens = quicksift::ui::tokens;
-        const UINT cadence = uiFramework_.Motion().AnyActive() ? tokens::kAnimationFrameMs : tokens::kIdlePollMs;
+        // Frame cadence is requested below one system tick (kAnimationTimerRequestMs):
+        // a 16 ms request fired every second 15.625 ms tick (~32 Hz).
+        const UINT cadence = uiFramework_.Motion().AnyActive() ? tokens::kAnimationTimerRequestMs : tokens::kIdlePollMs;
         if (cadence != animationTimerIntervalMs_ && hwnd_) {
             if (SetTimer(hwnd_, ID_TIMER_ANIMATION, cadence, nullptr) != 0)
                 animationTimerIntervalMs_ = cadence;

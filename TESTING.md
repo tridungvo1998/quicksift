@@ -66,6 +66,26 @@ The other deterministic check programs in `scripts/checks/` follow the same rule
   - Time-based stepping. Two 8 ms frames equal one 16 ms frame, so timer jitter does not change the curve. A stalled frame is capped at `kPaneSmoothScrollMaxStepMs`.
   - Offsets are whole pixels. The first frame moves about a third of a notch.
   - The hover repaint rule (`core::hover::Transition`): 50 moves inside a button, then a leave and a stale second leave, give exactly 2 repaints.
+- `left_pane_motion_checks.cpp` (0.9.6.0 spring-out artifact, slow switch to Settings and Settings scroll lag; `core/left_pane_motion_policy.h`) covers:
+  - Reveal geometry. Over 100–200% scaling and several window widths, children are visible only while the eased backdrop covers the content rect. Visibility is monotonic over the open blend, and the content is fully shown when the pane is open. A regression model shows that the old 0.82 blend threshold overhung the right edge.
+  - Exposure (`ExposedByMove`):
+    - Every pixel of the old rect outside the new one is covered, including the corners the radius cuts away.
+    - Strips stay inside the inflated old rect.
+    - An unchanged rect exposes nothing.
+  - Hover intent (`DecideTabHover`):
+    - In a pointer sweep from the top tab to Settings, the old rule switches 5 times at the 62.5 ms poll and the new rule switches once.
+    - It reaches Settings within two 15.625 ms polls of stopping.
+    - Jitter within 4 DIP switches. A slow drift switches after the 90 ms dwell.
+    - The first sample never switches.
+  - The tab repaint rule: a plain switch repaints 2 tabs, and newly shown tabs repaint all 6. Region cache keys.
+  - Timing stats:
+    - `FrameStats` means and maxima.
+    - Rate limiting through `StatsDue`. It logs at most once per interval, and when a glide settles, unless a line was written within the interval.
+  - Pacer and timer:
+    - `FramePeriodUs` clamping (50–120 Hz, unknown = 60 Hz).
+    - The one-in-flight `FrameGate`.
+    - The USER-timer tick model: 16 ms fires at 31.25 ms, 10 ms at 15.625 ms.
+  - The named constants.
 - `lifecycle_checks.cpp`: the worker shutdown token (`core/worker_lifetime.h`), the 7-day diagnostic-file retention decisions (`core/log_retention.h`), the shared log-and-continue helper (`core/log_and_continue.h`: message format, per-site rate limiting and suppressed counts, and that it never throws, even from a throwing sink), and the previous-session log browser policy (`core/session_log_browser.h`: current session, reparse points, folders and foreign names excluded; newest first; the 60-entry cap; size labels; the 2 MiB tail plan; BOM and partial-line skipping; path-like names rejected).
 - `view_load_checks.cpp`: the Single View load rules (`core/view_load_policy.h`: decode cap bounded by the device's maximum bitmap edge, the satisfiable edge, no RAW full re-request once the exact bucket holds a full-quality result, view-lane decodes free of the pan/zoom interaction epoch, a stale running view job never absorbing a new request, the stall-watchdog timing) and decode-budget liveness (oversized reservation admitted after the drain, a cancelled waiter returns with no permit/byte leak, `ShrinkTo`).
 - `filmstrip_checks.cpp`: the Single View filmstrip rules (`core/filmstrip_policy.h`: window centring and clamping for empty / 1-image folders, the ends, fast stepping and a filtered-out current image; band and cell hit-testing edges, including the background below the last cell; the image width reserved while the strip is open; toggle placement left of the open strip at 100% and 200% DPI; wheel stepping with precision-wheel accumulation; the grid thumbnail target; the one-thumbnail cap while the image on screen decodes; round 23: the fade target and logical hit-testing, the decode window with its margin and the drop rule for cells that scrolled out, badge sizing, and the blurry-photo outline colours (contrast against both themes' card surfaces) and dash pattern from `core/blur_outline_policy.h`).
@@ -160,5 +180,31 @@ Windows manual gate:
 - Saturate GPU cache with thumbnails, Full, Preview and tiles; revisit active/visible photos, replace lower-resolution surfaces, force device loss and memory pressure. Check byte accounting and protected-photo behavior.
 - Cache disk fills or directories are deleted while writing: repair/reject safely; corrupt/truncate cache entries and verify checksum rejection/regeneration. No durability setting for originals/XMP/session may change.
 - Rapid Single View navigation through large RAWs while scanning; cancelled scans must not continue into fallback decoding or display stale previews. Verify Lightroom interop, auto-advance, shortcut sheet, filmstrip badges/fade and all EN/VI help still work.
+
+## Left pane motion gate (0.9.6.0)
+
+These checks run on Windows. Use 100%, 150% and 200% scaling, light and dark themes, and Windows animations on and off. The session log is `QuickSiftData\Logs\QuickSift-<date-time>-<pid>.log` next to `QuickSift.exe`, category `Pane`.
+
+- **Spring-out.** Hover the left edge over a bright photo, slowly and quickly, in every section (Library, Info and Settings in particular):
+  - No button, list or text may appear outside the pane's right edge while it opens or closes.
+  - No old pane pixels may remain on the left margin or at the rounded corners.
+  - When the pane is fully open or closed, no seam may remain on the photo.
+  - Repeat while thumbnails are loading.
+- **Tab switch.**
+  - Sweep the pointer from Library to Settings in one move. Only Settings should open, with no flashing of File, Cull & Rate, Filter or Info.
+  - Rest on a tab: it should open immediately. Move slowly down the tabs: each tab opens after a short moment.
+  - In the log, `pane_tab_switch` should report `regions_set` 0 once the section has been shown at this size, `tabs_repainted` 2 and a small `ms`. `parent_invalidations` should be no more than the number of controls the previous section had visible.
+  - Check pinned mode and keyboard tab commands as well.
+- **Settings scroll.** Use a short window so Settings scrolls.
+  - Spin the wheel slowly, fast and continuously, and use a precision touchpad.
+  - `pane_scroll_stats` should report `source=pacer` and `gap_ms_mean` close to the display period: 16.7 at 60 Hz. A 144 Hz display is clamped to the 120 Hz maximum, so expect 8.3. `frame_ms_mean` should stay well below the period.
+  - About 31 ms with `source=timer` means the high-resolution timer is unavailable (older Windows).
+  - Note `painted_per_frame` for the follow-up.
+- **No regressions.**
+  - Hover flicker stays gone, as does the Settings over-scroll at the top.
+  - The pane still auto-hides when the pointer leaves.
+  - Toasts and hover fades keep their speed.
+  - CPU in Task Manager is idle once the pointer stops: the pacer thread parks and the auto-hide poll goes back to 62.5 ms when the pane closes.
+  - Closing the app during a glide exits cleanly.
 
 Off-Windows object compilation and portable/sanitizer checks do not substitute for these UI, handler, packaging and driver tests.

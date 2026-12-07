@@ -31,14 +31,24 @@ inline constexpr int kLeftPaneMaxWidthDip = 480;
 // Pane width is clamp(clientWidth * fraction, min, max) for a given window size.
 inline constexpr float kLeftPaneWidthFraction = 0.30f;
 inline constexpr int kLeftPaneHideGraceMs = 280;
-// Show pane children only once the expanding chrome is nearly full-width.
-// Content is laid out at LeftPaneOpenRect; revealing too early lets children stick
-// out past the still-narrow animated backdrop (open/draw flicker).
-// Content stays shown for the rest of the open session (no per-frame show/hide).
-inline constexpr float kLeftPaneContentRevealBlend = 0.82f;
-// While closing, hide children once the backdrop has clearly started shrinking so
-// they never overhang the closing chrome; hysteresis vs reveal avoids thrash.
-inline constexpr float kLeftPaneContentHideBlend = 0.68f;
+// Pane children are laid out at LeftPaneOpenRect and shown only while the animated
+// backdrop covers that whole content rect (core::pane_motion::ContentFitsPane). The
+// old blend thresholds (reveal 0.82 / hide 0.68 linear = 91 % / 76 % of the eased
+// width) let children overhang the backdrop's right edge while it moved.
+// Backdrop moves invalidate what they uncover (core::pane_motion::ExposedByMove),
+// grown by this antialiased-edge margin.
+inline constexpr int kLeftPaneEdgeRepaintMarginDip = 2;
+// Tab hover intent (core::pane_motion::DecideTabHover): a hovered tab switches once
+// the pointer moved at most kLeftPaneTabHoverStillDip (Manhattan) since the previous
+// poll, or after kLeftPaneTabHoverDwellMs on it; sweeping across tabs switches none
+// of the sections in between.
+inline constexpr int kLeftPaneTabHoverStillDip = 4;
+inline constexpr int kLeftPaneTabHoverDwellMs = 90;
+// Auto-hide / tab-hover poll (ID_TIMER_AUTOHIDE): kAutoHidePollMs while the pane is
+// closed; while it is open the request is below one system tick (15.625 ms), so it
+// fires every tick instead of every fourth.
+inline constexpr unsigned kAutoHidePollMs = 60;
+inline constexpr unsigned kLeftPaneOpenHoverPollMs = 15;
 // Left-pane wheel scrolling applies child moves + one compose at most once per
 // frame (core::pane::GateScrollApply); wheel messages in between move the offset only.
 inline constexpr unsigned kPaneScrollFrameMs = tokens::kAnimationFrameMs;
@@ -46,6 +56,19 @@ inline constexpr unsigned kPaneScrollFrameMs = tokens::kAnimationFrameMs;
 inline constexpr int kPaneScrollRepaintMarginDip = 1;
 // A slow scroll frame (>= pane_timing::kSlowPaneMs) is logged at most this often.
 inline constexpr int kPaneScrollSlowLogIntervalMs = 1000;
+// Scroll frames are paced by ui::framework::FramePacer (high-resolution waitable
+// timer on a worker, one posted frame in flight) at the display refresh rate
+// clamped to [kPaneFrameMinHz, kPaneFrameMaxHz]. Without it the frame timer is
+// requested at kPaneScrollTimerRequestMs (below one 15.625 ms tick, so it fires
+// every tick; SetTimer(16) fired every second tick, ~32 Hz).
+inline constexpr int kPaneFrameMinHz = 50;
+inline constexpr int kPaneFrameMaxHz = 120;
+inline constexpr unsigned kPaneScrollTimerRequestMs = 10;
+// [Pane] pane_scroll_stats (frames, frame ms, frame gap ms per glide) at most this often.
+inline constexpr int kPaneScrollStatsLogIntervalMs = 2000;
+// [Pane] pane_tab_switch (hover-to-composed ms + work counts) at most this often,
+// except slow switches (>= pane_timing::kSlowPaneMs), which share the same limit.
+inline constexpr int kPaneTabSwitchLogIntervalMs = 1000;
 // Smooth pane scroll (core::pane::SmoothScroll): the drawn offset eases toward the
 // wheel/keyboard target exponentially (no overshoot), position += (target -
 // position) * (1 - exp(-dt / tau)), one step per kPaneScrollFrameMs frame, and

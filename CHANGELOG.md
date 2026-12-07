@@ -52,8 +52,41 @@
   - **A precision touchpad follows your fingers 1:1 with no easing.** QuickSift recognises it by wheel deltas that are not whole notches. For 250 ms after one, the whole gesture stays direct.
   - **With Windows animations turned off, scrolling is instant.**
   - **PageUp/PageDown page through the pane** while a pane button has keyboard focus. Tab still scrolls the focused button into view, now with the same glide. Home/End keep their global first/last-photo meaning.
-  - **The glide runs on the existing 16 ms pane scroll frame timer, which stops once the glide settles.** A tab switch or pane close stops it where it is.
+  - **The glide runs on the pane scroll frame source, which stops once the glide settles.** A tab switch or pane close stops it where it is. (The follow-up below replaces the 16 ms timer with a display-rate frame pacer.)
   - Each frame still moves the controls in one batch and does one repaint of the content area, scrollbar and moved controls, in whole pixels with no allocation. A frame that arrives late advances at most 48 ms of the curve, so a stall never makes the pane jump.
+
+### Fixed: left pane spring-out artifact, slow switch to Settings, Settings scroll lag
+
+Follow-up to the two fixes above, after testing on Windows. Each cause below was found by reading the code and by portable models (`left_pane_motion_checks`). None was measured on Windows. The new `pane_tab_switch` and `pane_scroll_stats` log lines measure them on your machine.
+
+- **No more artifact at the right edge while the left pane springs out.** These were the causes:
+  - **Pane content appeared before the pane was wide enough.** Content is laid out at the pane's open size, and it became visible at 82% of the open animation. With the eased width, the pane is only 91% wide at that point, so buttons, the folder list and the Info panel stuck out past the pane's right edge over the photos for the last few frames. Content now appears only once the moving pane covers it completely (`core::pane_motion::ContentFitsPane`), and hides as soon as it no longer does.
+  - **Moving the pane did not repaint what it uncovered.** The pane is moved without redrawing, so the strip it left behind on the left margin, and the corners its rounded outline cut away as the radius grew, kept old pane pixels. The uncovered strips and corners are now repainted underneath every frame (`core::pane_motion::ExposedByMove`, plus a 2 DIP antialiasing margin). The photo canvas is not repainted every frame, because that flickered under the pane before. If the moving pane uncovered part of it, the canvas gets one repaint when the motion ends.
+  - **The newly covered strip was painted later.** Each animation frame now repaints the pane in the same step that moves it, so the screen never shows a frame with a stale strip at the moving edge.
+  - **The animation ran at about 32 frames per second.** Windows timers fire on a 15.625 ms clock tick, so a 16 ms timer fires every second tick (31.25 ms). The 180 ms open animation got about 6 frames. The animation timer is now requested below one tick (`kAnimationTimerRequestMs` = 10 ms), so it fires on every tick (about 64 per second, about 12 frames). Animations are time-based, so they keep the same speed and only get smoother. This applies to every animation that uses the shared timer, including hover fades and toasts.
+- **Switching to Settings is faster.** These were the causes:
+  - **Moving the pointer across the tabs opened every tab on the way.** Tab hover is polled, and every poll that found a different tab under the pointer switched to it. Going from **Library** down to **Settings** laid out and painted File, Cull & Rate, Filter and Info first (5 switches at normal pointer speed in the model). Now a tab switches once the pointer is almost still on it (at most 4 DIP of movement since the previous poll) or has stayed on it for 90 ms (`core::pane_motion::DecideTabHover`). A sweep now switches once. The poll also runs every clock tick while the pane is open (about 16 ms) instead of every 62.5 ms, so the tab under a resting pointer opens sooner.
+  - **Every switch to a tall section repainted the photo canvas and the status bar.** Settings is taller than the pane in most windows. Its controls are first placed at their unscrolled position, and the code repainted the window under each one that reached past the visible area, including a full canvas frame. They had never drawn there, because they were placed without redrawing and moved into place in the same step. That repaint is gone. A control now repaints underneath only where it really was drawn before the layout. The hard case this guarded, a caption change painting a control at its unscrolled position, already cannot happen during layout. Both verifiers now enforce that.
+  - **Every switch recreated every control's rounded region and repainted all six tabs.** Regions are now cached by size, radius and kind, and recreated only when one of these changes, for example after a DPI, language or window size change. A switch repaints only the previous and the new active tab, unless the tabs were just shown, moved or resized, or the theme or language changed.
+- **Settings scrolling is smoother.** These were the causes:
+  - **The scroll glide ran at about 32 frames per second.** It used the same 16 ms timer, which fires every 31.25 ms, and Windows only delivers timer messages when nothing else is waiting. Scroll frames now come from a frame pacer (`ui::framework::FramePacer`). It is one worker thread that waits on a high-resolution waitable timer (Windows 10 1803 and later) at the display refresh rate, clamped to 50–120 Hz. It does not change the system timer resolution or spin. It posts one frame message to the UI thread at a time, and the next one only after the previous one has run, so a slow frame never queues a backlog ahead of input. Without the high-resolution timer, the old timer is used, requested below one tick (about 64 per second). The glide curve is time-based, so only the smoothness changes.
+  - **Off-screen controls still cost work every frame.** Controls that stay hidden outside the visible area are now skipped before any window query.
+  - **Not changed, and why.** Each frame still moves the visible controls and repaints them, because every control paints the frosted slice behind it and that slice depends on its position. Scrolling a cached image of the content would show the frost in the wrong place. The new `pane_scroll_stats` line reports the frame cost and the controls moved and painted per frame, so the next step can be based on measurements.
+- **Timing logs (new, INFO).** They are written to the session log, `QuickSiftData\Logs\QuickSift-<date-time>-<pid>.log` next to `QuickSift.exe`, in category `Pane`:
+  - `pane_tab_switch` is written at most once per second (`kPaneTabSwitchLogIntervalMs`). Its fields:
+    - `from` and `to`: section numbers. 1 = File, 2 = Cull & Rate, 3 = Filter, 4 = Library, 5 = Info, 6 = Settings.
+    - `ms`: layout plus the composed repaint.
+    - `hover_wait_ms`: how long hover intent waited.
+    - `placed`, `regions_set`, `regions_reused`, `parent_invalidations`, `sync_paints` and `tabs_repainted`: the work the switch did.
+    - `segments`: the per-step layout timing.
+  - `pane_scroll_stats` is written once per finished glide, or every 2 s during a long one, and never more than once per 2 s (`kPaneScrollStatsLogIntervalMs`). Its fields:
+    - `frames`.
+    - `frame_ms_mean` and `frame_ms_max`: the cost of one frame.
+    - `gap_ms_mean` and `gap_ms_max`: the delivered frame interval. About 16.7 at 60 Hz; about 31 means timer pacing.
+    - `moved_per_frame` and `painted_per_frame`.
+    - `source`: `pacer` or `timer`.
+    - `settled`.
+  - The existing `pane_section_switch`, `pane_reveal`, `pane_scroll_frame` (a slow frame, at most once per second) and `pane_slow_paint` lines are unchanged.
 
 ### Responsiveness and cache maintenance
 

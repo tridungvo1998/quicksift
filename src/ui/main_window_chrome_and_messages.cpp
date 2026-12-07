@@ -1112,6 +1112,9 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         case WM_APP_SESSION_LOG_WORKER_DONE:
             OnSessionLogWorkerDone();
             return 0;
+        case WM_APP_PANE_FRAME:
+            OnPaneFrameMessage();
+            return 0;
         case WM_TIMER:
             OnTimer(static_cast<UINT_PTR>(wParam));
             return 0;
@@ -1378,6 +1381,7 @@ LRESULT CALLBACK QuickSiftApplicationImpl::MainWndProc(HWND hwnd, UINT message, 
         KillTimer(hwnd_, ID_TIMER_USER_COMMENT_RETRY);
         KillTimer(hwnd_, ID_TIMER_LIBRARY_LIST_RETRY);
         KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+        paneFramePacer_.Shutdown(); // joins the pacer worker; no frame is posted after this
         paneScrollFlushArmed_ = false;
         paneScrollApplyPending_ = false;
         paneSmooth_.animating = false;

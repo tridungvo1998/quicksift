@@ -189,6 +189,9 @@ inline constexpr UINT WM_APP_BATCH_WORKER_DONE = WM_APP + 16;
 inline constexpr UINT WM_APP_SEARCH_WORKER = WM_APP + 17;
 // Previous-session log browser worker finished (listing or one bounded read).
 inline constexpr UINT WM_APP_SESSION_LOG_WORKER_DONE = WM_APP + 18;
+// ui::framework::FramePacer: one left-pane scroll frame (posted by the pacer
+// worker; at most one in flight).
+inline constexpr UINT WM_APP_PANE_FRAME = WM_APP + 19;
 
 
 inline constexpr UINT_PTR ID_TIMER_IDLE_QUALITY = 1;

@@ -1033,6 +1033,7 @@ def verify(root: Path) -> None:
     verify_pane_scroll_paint_contracts(root)
     verify_sidebar_lag_contracts(root)
     verify_hover_and_smooth_scroll_contracts(root)
+    verify_left_pane_motion_contracts(root)
     verify_first_pane_paint_contracts(root)
     verify_worker_lifetime_contracts(root)
     verify_diagnostic_retention_contracts(root)
@@ -1231,7 +1232,8 @@ def verify_polish_contracts(root: Path) -> None:
                   "raw_preview_checks.cpp", "search_query_checks.cpp", "jpeg_xmp_checks.cpp",
                   "sidecar_write_checks.cpp", "lifecycle_checks.cpp", "view_load_checks.cpp",
                   "filmstrip_checks.cpp", "xmp_interop_checks.cpp", "keyboard_shortcut_checks.cpp",
-                  "pane_scroll_checks.cpp", "sidebar_paint_checks.cpp", "smooth_scroll_checks.cpp"):
+                  "pane_scroll_checks.cpp", "sidebar_paint_checks.cpp", "smooth_scroll_checks.cpp",
+                  "left_pane_motion_checks.cpp"):
         if not (root / "scripts" / "checks" / check).exists():
             fail(f"portable check program is missing: scripts/checks/{check}")
 
@@ -1450,8 +1452,12 @@ def verify_pane_scroll_paint_contracts(root: Path) -> None:
     if "InvalidateUnderHiddenPaneChild(" not in hide:
         fail("hiding a pane child must repaint what was under it")
     apply_scroll = strip_cpp(function_body(pane_raw, "void QuickSiftApplicationImpl::ApplyPaneScroll("))
-    if "InvalidateUnderHiddenPaneChild(" not in apply_scroll:
-        fail("ApplyPaneScroll must repaint the area under children laid out outside the viewport")
+    # 0.9.6.0 tab-switch cost: a natural rect placed with SWP_NOREDRAW in the same pass
+    # never painted, so ApplyPaneScroll must not repaint under it (that repainted the
+    # canvas + status bar on every switch to Settings); RepositionPaneScroll(true)
+    # repaints only where the child was before the pass (panePaintedBeforeLayout_).
+    if "InvalidateUnderHiddenPaneChild(" in apply_scroll or not re.search(r"RepositionPaneScroll\(\s*true\s*\)", apply_scroll):
+        fail("ApplyPaneScroll must hand the just-placed children to RepositionPaneScroll(true) without repainting their never-painted natural rects")
     selector = strip_cpp(function_body(read(root, "src/ui/popup_menus_commands_and_folder_tree.cpp"),
         "void QuickSiftApplicationImpl::UpdateLanguageSelectorButton("))
     if "wcscmp" not in selector:
@@ -1492,7 +1498,7 @@ def verify_sidebar_lag_contracts(root: Path) -> None:
             if token in body:
                 fail(f"{signature.split('::')[1]} must not repaint/move per wheel message: {token}")
     request = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::RequestPaneScrollFrame("))
-    for token in ("pane::GateScrollApply(", "ID_TIMER_PANE_SCROLL_FRAME", "kPaneScrollFrameMs", "ApplyPaneScrollFrame()"):
+    for token in ("pane::GateScrollApply(", "ArmPaneScrollFrame(", "kPaneScrollFrameMs", "ApplyPaneScrollFrame()"):
         if token not in request:
             fail(f"RequestPaneScrollFrame is missing: {token}")
     if "OnPaneScrollFrameTimer()" not in strip_cpp(read(root, "src/ui/navigation_input_and_session.cpp")):
@@ -1615,7 +1621,7 @@ def verify_hover_and_smooth_scroll_contracts(root: Path) -> None:
     if "ScrollWindowEx(" in clean_pane:
         fail("the pane must not scroll with ScrollWindowEx (children carry position-dependent frost slices)")
     timer = strip_cpp(function_body(pane, "void QuickSiftApplicationImpl::OnPaneScrollFrameTimer("))
-    for token in ("StepPaneSmoothScroll(", "KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)", "kPaneScrollFrameMs",
+    for token in ("StepPaneSmoothScroll(", "DisarmPaneScrollFrame()", "ArmPaneScrollFrame(kPaneScrollFrameMs)",
                   "ApplyPaneScrollFrame()", "StopPaneSmoothScroll()"):
         if token not in timer:
             fail(f"OnPaneScrollFrameTimer must step the ease on the frame timer and stop it once settled: {token}")
@@ -1647,6 +1653,148 @@ def verify_hover_and_smooth_scroll_contracts(root: Path) -> None:
         fail("CMake does not list src/core/smooth_scroll_policy.h")
     if not (root / "scripts/checks/smooth_scroll_checks.cpp").exists():
         fail("portable check program is missing: scripts/checks/smooth_scroll_checks.cpp")
+
+
+def verify_left_pane_motion_contracts(root: Path) -> None:
+    """0.9.6.0 pane spring-out artifact, slow switch to Settings and Settings scroll lag:
+    children show only while the moving backdrop covers them, backdrop moves repaint what
+    they uncover, tab hover has intent, a switch repaints only what changed (no canvas
+    repaint, cached regions, two tabs), scroll frames come from a high-resolution pacer
+    (WM_TIMER at 16 ms fired at ~32 Hz), and switch/scroll timing is logged rate-limited.
+    Mirrored in verify-source.ps1."""
+    pane = read(root, "src/ui/main_window_controls_layout_and_painting.cpp")
+    def body(signature: str) -> str:
+        return strip_cpp(function_body(pane, signature))
+    core = read(root, "src/core/left_pane_motion_policy.h")
+    for token in ("constexpr bool ContentFitsPane(", "constexpr Exposure ExposedByMove(", "constexpr TabHoverDecision DecideTabHover(",
+                  "constexpr bool TabNeedsRepaint(", "struct RegionShape", "struct FrameStats", "constexpr bool StatsDue(",
+                  "constexpr int FramePeriodUs(", "class FrameGate", "constexpr double TickQuantizedIntervalMs("):
+        if token not in core:
+            fail(f"core/left_pane_motion_policy.h is missing: {token}")
+    if re.search(r"#\s*include\s*<windows\.h>|\bHWND\b|std::vector|std::function|\bnew\b", strip_cpp(core)):
+        fail("core/left_pane_motion_policy.h must stay portable and allocation-free")
+    cmake = read(root, "CMakeLists.txt")
+    for header in ("src/core/left_pane_motion_policy.h", "src/ui/framework/frame_pacer.h"):
+        if header not in cmake:
+            fail(f"CMake does not list {header}")
+    checks = root / "scripts/checks/left_pane_motion_checks.cpp"
+    if not checks.exists():
+        fail("portable check program is missing: scripts/checks/left_pane_motion_checks.cpp")
+    for token in ("ContentFitsPane(", "ExposedByMove(", "DecideTabHover(", "TickQuantizedIntervalMs(", "FrameGate"):
+        if token not in checks.read_text(encoding="utf-8"):
+            fail(f"left_pane_motion_checks.cpp must exercise {token}")
+    metrics = read(root, "src/ui/ui_layout_metrics.h")
+    for token in ("kLeftPaneEdgeRepaintMarginDip", "kLeftPaneTabHoverStillDip", "kLeftPaneTabHoverDwellMs", "kAutoHidePollMs",
+                  "kLeftPaneOpenHoverPollMs", "kPaneFrameMinHz", "kPaneFrameMaxHz", "kPaneScrollTimerRequestMs",
+                  "kPaneScrollStatsLogIntervalMs", "kPaneTabSwitchLogIntervalMs"):
+        if not re.search(rf"inline constexpr[^;\n]*\b{token}\b", metrics):
+            fail(f"named left-pane motion constant missing from ui_layout_metrics.h: {token}")
+    if re.search(r"\bkLeftPaneContentRevealBlend\b|\bkLeftPaneContentHideBlend\b", strip_cpp(metrics) + strip_cpp(pane)):
+        fail("pane content reveal must be geometric (ContentFitsPane), not the old blend thresholds")
+    if not re.search(r"inline constexpr[^;\n]*\bkAnimationTimerRequestMs\b", read(root, "src/ui/ui_design_tokens.h")):
+        fail("ui_design_tokens.h must define kAnimationTimerRequestMs")
+    cadence = strip_cpp(function_body(read(root, "src/app/quicksift_application.cpp"),
+        "void QuickSiftApplicationImpl::UpdateAnimationCadence("))
+    if "tokens::kAnimationTimerRequestMs" not in cadence or "kAnimationFrameMs" in cadence:
+        fail("UpdateAnimationCadence must request kAnimationTimerRequestMs (a 16 ms request fires at ~32 Hz)")
+    # 1. Spring-out artifact.
+    if "pane_motion::ContentFitsPane(" not in body("bool QuickSiftApplicationImpl::LeftPaneShouldShowContent("):
+        fail("LeftPaneShouldShowContent must show children only while the backdrop covers them (ContentFitsPane)")
+    place = body("bool QuickSiftApplicationImpl::PlaceLeftPaneBackdrop(")
+    if place.count("InvalidateLeftPaneExposure(") < 2 or "leftPaneBackdropLastRect_" not in place:
+        fail("PlaceLeftPaneBackdrop must repaint what both a move and a hide uncover (InvalidateLeftPaneExposure)")
+    exposure = body("void QuickSiftApplicationImpl::InvalidateLeftPaneExposure(")
+    if "pane_motion::ExposedByMove(" not in exposure or "kLeftPaneEdgeRepaintMarginDip" not in exposure:
+        fail("InvalidateLeftPaneExposure must use core ExposedByMove with the named edge margin")
+    below = body("void QuickSiftApplicationImpl::InvalidateBelowLeftPaneBackdrop(")
+    if "RDW_ALLCHILDREN | RDW_ERASE" in below or re.search(r"RedrawWindow\(hwnd_[^;]*RDW_ALLCHILDREN", below) or \
+            "child == canvas_" not in below or "leftPaneCanvasExposed_ = true" not in below:
+        fail("backdrop exposure must repaint the parent and GDI siblings only, never a D2D canvas frame per tick")
+    frame = body("void QuickSiftApplicationImpl::LayoutLeftPaneAnimationFrame(")
+    for token in ("UpdateWindow(flyoutBackdrop_)", "leftPaneCanvasExposed_", "InvalidateCanvas()"):
+        if token not in frame:
+            fail(f"LayoutLeftPaneAnimationFrame must compose each frame and settle the canvas once: {token}")
+    # 2. Slow switch to Settings.
+    hover = body("void QuickSiftApplicationImpl::UpdateAutoHideFromCursor(")
+    for token in ("pane_motion::DecideTabHover(", "kLeftPaneTabHoverStillDip", "kLeftPaneTabHoverDwellMs", "TabHoverDecision::Switch"):
+        if token not in hover:
+            fail(f"tab hover must use hover intent: {token}")
+    switch = body("void QuickSiftApplicationImpl::SetActiveFlyout(")
+    for token in ("kLeftPaneOpenHoverPollMs", "kAutoHidePollMs", "LogPaneTabSwitch(", "paneWork_.Reset()"):
+        if token not in switch:
+            fail(f"SetActiveFlyout is missing: {token}")
+    if "kAutoHidePollMs" not in pane[pane.find("StartUiTimer(ID_TIMER_AUTOHIDE"):][:80]:
+        fail("the auto-hide poll must start at kAutoHidePollMs")
+    log_switch = body("void QuickSiftApplicationImpl::LogPaneTabSwitch(")
+    if "kPaneTabSwitchLogIntervalMs" not in log_switch or "paneWork_." not in log_switch:
+        fail("pane_tab_switch must be rate-limited and carry the work counts")
+    if "L\"pane_tab_switch\"" not in pane:
+        fail("the pane_tab_switch log key is missing")
+    reposition = body("void QuickSiftApplicationImpl::RepositionPaneScroll(")
+    if "panePaintedBeforeLayout_" not in reposition or reposition.count("ForgetPaneRegion(") < 3:
+        fail("RepositionPaneScroll must repaint only pre-layout pixels and forget regions it replaces")
+    if "DisarmPaneScrollFrame()" not in reposition or "KillTimer(" in reposition:
+        fail("RepositionPaneScroll must stop the frame source through DisarmPaneScrollFrame")
+    layout_controls = body("void QuickSiftApplicationImpl::LayoutControls(")
+    capture = layout_controls.find("CapturePanePaintedRects()")
+    if capture < 0 or capture > layout_controls.find("HideLeftPaneSectionContentExcept("):
+        fail("LayoutControls must capture the pre-layout painted rects before hiding/placing pane children")
+    for signature in ("void QuickSiftApplicationImpl::LayoutFoldersSection(", "void QuickSiftApplicationImpl::LayoutInfoSection(",
+                      "void QuickSiftApplicationImpl::LayoutButtonFlowSection(", "void QuickSiftApplicationImpl::LayoutSettingsSection(",
+                      "void QuickSiftApplicationImpl::PlacePaneChild("):
+        section = body(signature)
+        for token in ("SetWindowTextW(", "UpdateWindow(", "RDW_UPDATENOW", "UpdateLanguageSelectorButton("):
+            if token in section:
+                fail(f"{signature.split('::')[1]} must not paint a child at its natural rect ({token}): nothing may paint before ApplyPaneScroll")
+    place_child = body("void QuickSiftApplicationImpl::PlacePaneChild(")
+    if "PaneRegionCached(" not in place_child or "RememberPaneRegion(" not in place_child:
+        fail("PlacePaneChild must skip SetWindowRgn for an unchanged shape (region cache)")
+    compose = body("void QuickSiftApplicationImpl::RedrawActiveFlyoutContents(")
+    if "pane_motion::TabNeedsRepaint(" not in compose:
+        fail("a section switch must repaint only the tabs whose look changed (TabNeedsRepaint)")
+    hide = body("void QuickSiftApplicationImpl::HideLeftPaneSectionContentExcept(")
+    if "PanePaintedRect(" not in hide:
+        fail("hiding a pane child must repaint only what it could have painted (PanePaintedRect)")
+    # 3. Settings scroll lag.
+    arm = body("void QuickSiftApplicationImpl::ArmPaneScrollFrame(")
+    for token in ("paneFramePacer_.Start(", "WM_APP_PANE_FRAME", "pane_motion::FramePeriodUs(", "kPaneFrameMinHz",
+                  "kPaneScrollTimerRequestMs", "ID_TIMER_PANE_SCROLL_FRAME"):
+        if token not in arm:
+            fail(f"ArmPaneScrollFrame is missing: {token}")
+    disarm = body("void QuickSiftApplicationImpl::DisarmPaneScrollFrame(")
+    if "paneFramePacer_.Stop()" not in disarm or "KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)" not in disarm:
+        fail("DisarmPaneScrollFrame must stop both frame sources")
+    message = body("void QuickSiftApplicationImpl::OnPaneFrameMessage(")
+    consumed = message.find("paneFramePacer_.Consumed()")
+    if consumed < 0 or consumed > message.find("OnPaneScrollFrameTimer()"):
+        fail("OnPaneFrameMessage must release the one-in-flight gate before running the frame")
+    for signature in ("void QuickSiftApplicationImpl::BeginPaneScrollMotion(", "void QuickSiftApplicationImpl::RequestPaneScrollFrame(",
+                      "void QuickSiftApplicationImpl::OnPaneScrollFrameTimer("):
+        if "SetTimer(" in body(signature):
+            fail(f"{signature.split('::')[1]} must arm frames through ArmPaneScrollFrame, not SetTimer")
+    chrome = strip_cpp(read(root, "src/ui/main_window_chrome_and_messages.cpp"))
+    if "case WM_APP_PANE_FRAME:" not in chrome or "paneFramePacer_.Shutdown()" not in chrome:
+        fail("the main window must dispatch WM_APP_PANE_FRAME and shut the pacer down")
+    teardown = strip_cpp(function_body(read(root, "src/app/quicksift_application.cpp"),
+        "void QuickSiftApplicationImpl::StopAllWorkersForTeardown("))
+    if "paneFramePacer_.Shutdown()" not in teardown:
+        fail("StopAllWorkersForTeardown must join the pane frame pacer")
+    pacer = strip_cpp(read(root, "src/ui/framework/frame_pacer.h"))
+    for token in ("CREATE_WAITABLE_TIMER_HIGH_RESOLUTION", "gate_.TryPost()", "WaitForMultipleObjects(", "thread_.join()"):
+        if token not in pacer:
+            fail(f"frame_pacer.h is missing: {token}")
+    if re.search(r"\bSleep\s*\(|\bYieldProcessor\b|while\s*\(\s*true\s*\)|DwmFlush\s*\(", pacer):
+        fail("the frame pacer must block on its timer (no sleep/spin/DwmFlush loop)")
+    record = body("void QuickSiftApplicationImpl::RecordPaneScrollFrame(")
+    if re.search(r"QS_LOG|std::wstring|std::to_wstring|emplace_back|push_back", record):
+        fail("RecordPaneScrollFrame runs every frame: no logging or allocation")
+    stats = body("void QuickSiftApplicationImpl::MaybeLogPaneScrollStats(")
+    if "pane_motion::StatsDue(" not in stats or "kPaneScrollStatsLogIntervalMs" not in stats:
+        fail("pane_scroll_stats must be rate-limited through StatsDue")
+    if "L\"pane_scroll_stats\"" not in pane:
+        fail("the pane_scroll_stats log key is missing")
+    if "RecordPaneScrollFrame(" not in body("void QuickSiftApplicationImpl::ApplyPaneScrollFrame("):
+        fail("every applied scroll frame must be recorded for pane_scroll_stats")
 
 
 def verify_first_pane_paint_contracts(root: Path) -> None:

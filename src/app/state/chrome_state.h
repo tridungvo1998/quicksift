@@ -37,7 +37,7 @@ struct ChromeState {
     std::chrono::steady_clock::time_point fullscreenEdgeHoverSince_{};
 
     std::chrono::steady_clock::time_point lastAnimationTick_{};
-    // Current ID_TIMER_ANIMATION period (tokens::kIdlePollMs or kAnimationFrameMs).
+    // Current ID_TIMER_ANIMATION request (tokens::kIdlePollMs or kAnimationTimerRequestMs).
     UINT animationTimerIntervalMs_ = 33;
 
     std::chrono::steady_clock::time_point fullscreenLeaveSince_{};

@@ -60,6 +60,11 @@ inline constexpr int kMotionStandardMs = 180;  // panes and overlays appearing
 inline constexpr int kMotionSlowMs = 250;      // toasts leaving, large surfaces
 // Frame cadence while something animates vs. the idle UI poll.
 inline constexpr unsigned kAnimationFrameMs = 16;
+// What ID_TIMER_ANIMATION actually requests while something animates: below one
+// system tick (15.625 ms) so it fires every tick (~64 Hz). A 16 ms request expires
+// just after a tick and fired every second one (~32 Hz: a 180 ms pane open got six
+// frames). Animations are time-based, so the rate changes smoothness, not speed.
+inline constexpr unsigned kAnimationTimerRequestMs = 10;
 inline constexpr unsigned kIdlePollMs = 33;
 
 // Linear progress rate (units per second) that covers 0..1 in `durationMs`.

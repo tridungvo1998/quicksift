@@ -420,7 +420,12 @@ private:
     // Scrollable left pane (every tab): natural (unscrolled) child rects captured
     // after layout, shifted by the per-tab offset, clipped/hidden to the viewport.
     void ApplyPaneScroll(const RECT& viewport);
-    void RepositionPaneScroll();
+    // `afterLayout`: the children were just placed at their natural rects by this
+    // layout pass (never painted there); only panePaintedBeforeLayout_ may need a
+    // parent repaint.
+    void RepositionPaneScroll(bool afterLayout = false);
+    // Records panePaintedBeforeLayout_ (start of LayoutControls).
+    void CapturePanePaintedRects();
     // Eased: wheel notches, page and keyboard scrolls ease toward an accumulated
     // target (instant with reduced motion). Direct: precision-touchpad deltas track
     // 1:1 at once. Both stay clamped to [0, MaxScroll].
@@ -438,6 +443,14 @@ private:
     void RequestPaneScrollFrame();
     void ApplyPaneScrollFrame();
     void OnPaneScrollFrameTimer();
+    // The pane scroll frame source: the FramePacer (WM_APP_PANE_FRAME) when it runs,
+    // else ID_TIMER_PANE_SCROLL_FRAME. Arm = next frame in ~delayMs / one period.
+    void ArmPaneScrollFrame(unsigned delayMs);
+    void DisarmPaneScrollFrame();
+    void OnPaneFrameMessage();
+    // [Pane] pane_scroll_stats: one rate-limited line per glide.
+    void RecordPaneScrollFrame(std::chrono::steady_clock::time_point start, double frameMs);
+    void MaybeLogPaneScrollStats(bool settled);
     // Scroll repaint: the backdrop's viewport + scrollbar gutter and the shown
     // children only, composed once (no tabs, no z-order changes).
     void ComposePaneAfterScroll();
@@ -448,11 +461,26 @@ private:
     // `painted` (main-client coords): the pixels the child can have drawn; nullptr =
     // its whole window rect.
     void InvalidateUnderHiddenPaneChild(HWND window, const RECT* painted = nullptr);
+    // What a left-pane child or the backdrop could have painted, confined to the
+    // viewport when it was clipped to it or fully inside (main-client coords).
+    [[nodiscard]] RECT PanePaintedRect(HWND window) const;
+    // Repaints what a backdrop move uncovered: the main window and the GDI siblings
+    // below the backdrop (not the flip-model canvas; see leftPaneCanvasExposed_).
+    void InvalidateLeftPaneExposure(const RECT& oldRect, const RECT& newRect, int cornerPx);
+    void InvalidateBelowLeftPaneBackdrop(const RECT& rect);
+    // Window-region cache (paneRegionShapes_).
+    [[nodiscard]] bool PaneRegionCached(HWND child, const quicksift::core::pane_motion::RegionShape& shape) const;
+    void RememberPaneRegion(HWND child, const quicksift::core::pane_motion::RegionShape& shape);
+    void ForgetPaneRegion(HWND child);
+    // [Pane] pane_tab_switch: rate-limited duration + work counts of a section switch.
+    void LogPaneTabSwitch(FlyoutPanel from, FlyoutPanel to, double ms);
     void PaintLibraryList(HWND hwnd);
     RECT LibraryListThumbRect(HWND list) const;
     HBRUSH LibraryListBrush();
 
-    void RedrawActiveFlyoutContents();
+    // `allTabs`: repaint every tab (theme/language/geometry); false = only the tabs
+    // whose look a section switch changed (core::pane_motion::TabNeedsRepaint).
+    void RedrawActiveFlyoutContents(bool allTabs = true);
 
     void PaintMainWindow();
 

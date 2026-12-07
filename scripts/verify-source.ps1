@@ -998,7 +998,8 @@ foreach ($Check in @('animation_checks', 'batch_match_checks', 'design_tokens_ch
         'overlay_and_frost_checks', 'priority_policy_checks', 'ratings_exchange_checks', 'raw_preview_checks',
         'search_query_checks', 'thumbnail_layout_checks', 'ui_state_checks', 'write_lane_checks',
         'sidecar_write_checks', 'lifecycle_checks', 'view_load_checks', 'filmstrip_checks',
-        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks', 'sidebar_paint_checks', 'smooth_scroll_checks')) {
+        'xmp_interop_checks', 'keyboard_shortcut_checks', 'pane_scroll_checks', 'sidebar_paint_checks', 'smooth_scroll_checks',
+        'left_pane_motion_checks')) {
     [void](Read-SourceText "scripts\checks\$Check.cpp")
 }
 foreach ($Relative in @('src\core\blocking_wait.cpp', 'src\core\blocking_wait.h', 'src\core\presentation_settings.h',
@@ -1058,8 +1059,13 @@ if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'bool QuickSif
 if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::HideLeftPaneSectionContentExcept(')).Contains('InvalidateUnderHiddenPaneChild(')) {
     throw 'Hiding a pane child must repaint what was under it.'
 }
-if (-not (Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::ApplyPaneScroll(')).Contains('InvalidateUnderHiddenPaneChild(')) {
-    throw 'ApplyPaneScroll must repaint the area under children laid out outside the viewport.'
+# 0.9.6.0 tab-switch cost: a natural rect placed with SWP_NOREDRAW in the same pass never
+# painted, so ApplyPaneScroll must not repaint under it (that repainted the canvas + status
+# bar on every switch to Settings); RepositionPaneScroll(true) repaints only where the child
+# was before the pass (panePaintedBeforeLayout_).
+$ApplyScrollBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::ApplyPaneScroll(')
+if ($ApplyScrollBody.Contains('InvalidateUnderHiddenPaneChild(') -or -not [regex]::IsMatch($ApplyScrollBody, 'RepositionPaneScroll\(\s*true\s*\)')) {
+    throw 'ApplyPaneScroll must hand the just-placed children to RepositionPaneScroll(true) without repainting their never-painted natural rects.'
 }
 if (-not (Remove-CppComments (Get-FunctionBody (Read-SourceText 'src\ui\popup_menus_commands_and_folder_tree.cpp') 'void QuickSiftApplicationImpl::UpdateLanguageSelectorButton(')).Contains('wcscmp')) {
     throw 'UpdateLanguageSelectorButton must only set the caption when it changes.'
@@ -1120,7 +1126,7 @@ foreach ($Signature in @('bool QuickSiftApplicationImpl::ScrollPaneBy(', 'bool Q
     }
 }
 $RequestScrollBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::RequestPaneScrollFrame(')
-foreach ($Token in @('pane::GateScrollApply(', 'ID_TIMER_PANE_SCROLL_FRAME', 'kPaneScrollFrameMs', 'ApplyPaneScrollFrame()')) {
+foreach ($Token in @('pane::GateScrollApply(', 'ArmPaneScrollFrame(', 'kPaneScrollFrameMs', 'ApplyPaneScrollFrame()')) {
     if (-not $RequestScrollBody.Contains($Token)) { throw "RequestPaneScrollFrame is missing: $Token" }
 }
 if (-not (Remove-CppComments (Read-SourceText 'src\ui\navigation_input_and_session.cpp')).Contains('OnPaneScrollFrameTimer()')) {
@@ -1251,7 +1257,7 @@ if ((Remove-CppComments $ControlsPaintText).Contains('ScrollWindowEx(')) {
     throw 'The pane must not scroll with ScrollWindowEx (children carry position-dependent frost slices).'
 }
 $ScrollTimerBody = Remove-CppComments (Get-FunctionBody $ControlsPaintText 'void QuickSiftApplicationImpl::OnPaneScrollFrameTimer(')
-foreach ($Token in @('StepPaneSmoothScroll(', 'KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)', 'kPaneScrollFrameMs',
+foreach ($Token in @('StepPaneSmoothScroll(', 'DisarmPaneScrollFrame()', 'ArmPaneScrollFrame(kPaneScrollFrameMs)',
         'ApplyPaneScrollFrame()', 'StopPaneSmoothScroll()')) {
     if (-not $ScrollTimerBody.Contains($Token)) {
         throw "OnPaneScrollFrameTimer must step the ease on the frame timer and stop it once settled: $Token"
@@ -1288,6 +1294,162 @@ if ([regex]::IsMatch($SmoothCorePortable, '#\s*include\s*<windows\.h>|\bHWND\b|s
 }
 if (-not $CMakeText.Contains('src/core/smooth_scroll_policy.h')) { throw 'CMake does not list src/core/smooth_scroll_policy.h' }
 [void](Read-SourceText 'scripts\checks\smooth_scroll_checks.cpp')
+
+# 0.9.6.0 pane spring-out artifact, slow switch to Settings and Settings scroll lag:
+# children show only while the moving backdrop covers them, backdrop moves repaint what
+# they uncover, tab hover has intent, a switch repaints only what changed (no canvas
+# repaint, cached regions, two tabs), scroll frames come from a high-resolution pacer
+# (WM_TIMER at 16 ms fired at ~32 Hz), and switch/scroll timing is logged rate-limited.
+# Mirrors verify_left_pane_motion_contracts.
+function Get-PaneBody([string]$Signature) { return Remove-CppComments (Get-FunctionBody $ControlsPaintText $Signature) }
+$MotionCoreText = Read-SourceText 'src\core\left_pane_motion_policy.h'
+foreach ($Token in @('constexpr bool ContentFitsPane(', 'constexpr Exposure ExposedByMove(', 'constexpr TabHoverDecision DecideTabHover(',
+        'constexpr bool TabNeedsRepaint(', 'struct RegionShape', 'struct FrameStats', 'constexpr bool StatsDue(',
+        'constexpr int FramePeriodUs(', 'class FrameGate', 'constexpr double TickQuantizedIntervalMs(')) {
+    if (-not $MotionCoreText.Contains($Token)) { throw "core/left_pane_motion_policy.h is missing: $Token" }
+}
+if ([regex]::IsMatch((Remove-CppComments $MotionCoreText), '#\s*include\s*<windows\.h>|\bHWND\b|std::vector|std::function|\bnew\b')) {
+    throw 'core/left_pane_motion_policy.h must stay portable and allocation-free.'
+}
+foreach ($Header in @('src/core/left_pane_motion_policy.h', 'src/ui/framework/frame_pacer.h')) {
+    if (-not $CMakeText.Contains($Header)) { throw "CMake does not list $Header" }
+}
+$MotionChecksText = Read-SourceText 'scripts\checks\left_pane_motion_checks.cpp'
+foreach ($Token in @('ContentFitsPane(', 'ExposedByMove(', 'DecideTabHover(', 'TickQuantizedIntervalMs(', 'FrameGate')) {
+    if (-not $MotionChecksText.Contains($Token)) { throw "left_pane_motion_checks.cpp must exercise $Token" }
+}
+$MotionMetricsText = Read-SourceText 'src\ui\ui_layout_metrics.h'
+foreach ($Token in @('kLeftPaneEdgeRepaintMarginDip', 'kLeftPaneTabHoverStillDip', 'kLeftPaneTabHoverDwellMs', 'kAutoHidePollMs',
+        'kLeftPaneOpenHoverPollMs', 'kPaneFrameMinHz', 'kPaneFrameMaxHz', 'kPaneScrollTimerRequestMs',
+        'kPaneScrollStatsLogIntervalMs', 'kPaneTabSwitchLogIntervalMs')) {
+    if (-not [regex]::IsMatch($MotionMetricsText, "inline constexpr[^;\n]*\b$Token\b")) {
+        throw "Named left-pane motion constant missing from ui_layout_metrics.h: $Token"
+    }
+}
+if ([regex]::IsMatch((Remove-CppComments $MotionMetricsText) + (Remove-CppComments $ControlsPaintText), '\bkLeftPaneContentRevealBlend\b|\bkLeftPaneContentHideBlend\b')) {
+    throw 'Pane content reveal must be geometric (ContentFitsPane), not the old blend thresholds.'
+}
+if (-not [regex]::IsMatch((Read-SourceText 'src\ui\ui_design_tokens.h'), 'inline constexpr[^;\n]*\bkAnimationTimerRequestMs\b')) {
+    throw 'ui_design_tokens.h must define kAnimationTimerRequestMs.'
+}
+$CadenceBody = Remove-CppComments (Get-FunctionBody (Read-SourceText 'src\app\quicksift_application.cpp') 'void QuickSiftApplicationImpl::UpdateAnimationCadence(')
+if (-not $CadenceBody.Contains('tokens::kAnimationTimerRequestMs') -or $CadenceBody.Contains('kAnimationFrameMs')) {
+    throw 'UpdateAnimationCadence must request kAnimationTimerRequestMs (a 16 ms request fires at ~32 Hz).'
+}
+# 1. Spring-out artifact.
+if (-not (Get-PaneBody 'bool QuickSiftApplicationImpl::LeftPaneShouldShowContent(').Contains('pane_motion::ContentFitsPane(')) {
+    throw 'LeftPaneShouldShowContent must show children only while the backdrop covers them (ContentFitsPane).'
+}
+$PlaceBackdropBody = Get-PaneBody 'bool QuickSiftApplicationImpl::PlaceLeftPaneBackdrop('
+if ([regex]::Matches($PlaceBackdropBody, 'InvalidateLeftPaneExposure\(').Count -lt 2 -or -not $PlaceBackdropBody.Contains('leftPaneBackdropLastRect_')) {
+    throw 'PlaceLeftPaneBackdrop must repaint what both a move and a hide uncover (InvalidateLeftPaneExposure).'
+}
+$ExposureBody = Get-PaneBody 'void QuickSiftApplicationImpl::InvalidateLeftPaneExposure('
+if (-not $ExposureBody.Contains('pane_motion::ExposedByMove(') -or -not $ExposureBody.Contains('kLeftPaneEdgeRepaintMarginDip')) {
+    throw 'InvalidateLeftPaneExposure must use core ExposedByMove with the named edge margin.'
+}
+$BelowBody = Get-PaneBody 'void QuickSiftApplicationImpl::InvalidateBelowLeftPaneBackdrop('
+if ($BelowBody.Contains('RDW_ALLCHILDREN | RDW_ERASE') -or [regex]::IsMatch($BelowBody, 'RedrawWindow\(hwnd_[^;]*RDW_ALLCHILDREN') -or
+        -not $BelowBody.Contains('child == canvas_') -or -not $BelowBody.Contains('leftPaneCanvasExposed_ = true')) {
+    throw 'Backdrop exposure must repaint the parent and GDI siblings only, never a D2D canvas frame per tick.'
+}
+$AnimFrameBody = Get-PaneBody 'void QuickSiftApplicationImpl::LayoutLeftPaneAnimationFrame('
+foreach ($Token in @('UpdateWindow(flyoutBackdrop_)', 'leftPaneCanvasExposed_', 'InvalidateCanvas()')) {
+    if (-not $AnimFrameBody.Contains($Token)) { throw "LayoutLeftPaneAnimationFrame must compose each frame and settle the canvas once: $Token" }
+}
+# 2. Slow switch to Settings.
+$AutoHideBody = Get-PaneBody 'void QuickSiftApplicationImpl::UpdateAutoHideFromCursor('
+foreach ($Token in @('pane_motion::DecideTabHover(', 'kLeftPaneTabHoverStillDip', 'kLeftPaneTabHoverDwellMs', 'TabHoverDecision::Switch')) {
+    if (-not $AutoHideBody.Contains($Token)) { throw "Tab hover must use hover intent: $Token" }
+}
+$SetFlyoutBody = Get-PaneBody 'void QuickSiftApplicationImpl::SetActiveFlyout('
+foreach ($Token in @('kLeftPaneOpenHoverPollMs', 'kAutoHidePollMs', 'LogPaneTabSwitch(', 'paneWork_.Reset()')) {
+    if (-not $SetFlyoutBody.Contains($Token)) { throw "SetActiveFlyout is missing: $Token" }
+}
+$AutoHideStart = $ControlsPaintText.IndexOf('StartUiTimer(ID_TIMER_AUTOHIDE')
+if ($AutoHideStart -lt 0 -or -not $ControlsPaintText.Substring($AutoHideStart, 80).Contains('kAutoHidePollMs')) {
+    throw 'The auto-hide poll must start at kAutoHidePollMs.'
+}
+$LogSwitchBody = Get-PaneBody 'void QuickSiftApplicationImpl::LogPaneTabSwitch('
+if (-not $LogSwitchBody.Contains('kPaneTabSwitchLogIntervalMs') -or -not $LogSwitchBody.Contains('paneWork_.')) {
+    throw 'pane_tab_switch must be rate-limited and carry the work counts.'
+}
+if (-not $ControlsPaintText.Contains('L"pane_tab_switch"')) { throw 'The pane_tab_switch log key is missing.' }
+$RepositionMotionBody = Get-PaneBody 'void QuickSiftApplicationImpl::RepositionPaneScroll('
+if (-not $RepositionMotionBody.Contains('panePaintedBeforeLayout_') -or [regex]::Matches($RepositionMotionBody, 'ForgetPaneRegion\(').Count -lt 3) {
+    throw 'RepositionPaneScroll must repaint only pre-layout pixels and forget regions it replaces.'
+}
+if (-not $RepositionMotionBody.Contains('DisarmPaneScrollFrame()') -or $RepositionMotionBody.Contains('KillTimer(')) {
+    throw 'RepositionPaneScroll must stop the frame source through DisarmPaneScrollFrame.'
+}
+$LayoutControlsBody = Get-PaneBody 'void QuickSiftApplicationImpl::LayoutControls('
+$CaptureIndex = $LayoutControlsBody.IndexOf('CapturePanePaintedRects()')
+if ($CaptureIndex -lt 0 -or $CaptureIndex -gt $LayoutControlsBody.IndexOf('HideLeftPaneSectionContentExcept(')) {
+    throw 'LayoutControls must capture the pre-layout painted rects before hiding/placing pane children.'
+}
+foreach ($Signature in @('void QuickSiftApplicationImpl::LayoutFoldersSection(', 'void QuickSiftApplicationImpl::LayoutInfoSection(',
+        'void QuickSiftApplicationImpl::LayoutButtonFlowSection(', 'void QuickSiftApplicationImpl::LayoutSettingsSection(',
+        'void QuickSiftApplicationImpl::PlacePaneChild(')) {
+    $SectionBody = Get-PaneBody $Signature
+    foreach ($Token in @('SetWindowTextW(', 'UpdateWindow(', 'RDW_UPDATENOW', 'UpdateLanguageSelectorButton(')) {
+        if ($SectionBody.Contains($Token)) {
+            throw "$Signature must not paint a child at its natural rect ($Token): nothing may paint before ApplyPaneScroll."
+        }
+    }
+}
+$PlaceChildBody = Get-PaneBody 'void QuickSiftApplicationImpl::PlacePaneChild('
+if (-not $PlaceChildBody.Contains('PaneRegionCached(') -or -not $PlaceChildBody.Contains('RememberPaneRegion(')) {
+    throw 'PlacePaneChild must skip SetWindowRgn for an unchanged shape (region cache).'
+}
+if (-not (Get-PaneBody 'void QuickSiftApplicationImpl::RedrawActiveFlyoutContents(').Contains('pane_motion::TabNeedsRepaint(')) {
+    throw 'A section switch must repaint only the tabs whose look changed (TabNeedsRepaint).'
+}
+if (-not (Get-PaneBody 'void QuickSiftApplicationImpl::HideLeftPaneSectionContentExcept(').Contains('PanePaintedRect(')) {
+    throw 'Hiding a pane child must repaint only what it could have painted (PanePaintedRect).'
+}
+# 3. Settings scroll lag.
+$ArmBody = Get-PaneBody 'void QuickSiftApplicationImpl::ArmPaneScrollFrame('
+foreach ($Token in @('paneFramePacer_.Start(', 'WM_APP_PANE_FRAME', 'pane_motion::FramePeriodUs(', 'kPaneFrameMinHz',
+        'kPaneScrollTimerRequestMs', 'ID_TIMER_PANE_SCROLL_FRAME')) {
+    if (-not $ArmBody.Contains($Token)) { throw "ArmPaneScrollFrame is missing: $Token" }
+}
+$DisarmBody = Get-PaneBody 'void QuickSiftApplicationImpl::DisarmPaneScrollFrame('
+if (-not $DisarmBody.Contains('paneFramePacer_.Stop()') -or -not $DisarmBody.Contains('KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME)')) {
+    throw 'DisarmPaneScrollFrame must stop both frame sources.'
+}
+$FrameMessageBody = Get-PaneBody 'void QuickSiftApplicationImpl::OnPaneFrameMessage('
+$ConsumedIndex = $FrameMessageBody.IndexOf('paneFramePacer_.Consumed()')
+if ($ConsumedIndex -lt 0 -or $ConsumedIndex -gt $FrameMessageBody.IndexOf('OnPaneScrollFrameTimer()')) {
+    throw 'OnPaneFrameMessage must release the one-in-flight gate before running the frame.'
+}
+foreach ($Signature in @('void QuickSiftApplicationImpl::BeginPaneScrollMotion(', 'void QuickSiftApplicationImpl::RequestPaneScrollFrame(',
+        'void QuickSiftApplicationImpl::OnPaneScrollFrameTimer(')) {
+    if ((Get-PaneBody $Signature).Contains('SetTimer(')) { throw "$Signature must arm frames through ArmPaneScrollFrame, not SetTimer." }
+}
+$ChromeMotionText = Remove-CppComments (Read-SourceText 'src\ui\main_window_chrome_and_messages.cpp')
+if (-not $ChromeMotionText.Contains('case WM_APP_PANE_FRAME:') -or -not $ChromeMotionText.Contains('paneFramePacer_.Shutdown()')) {
+    throw 'The main window must dispatch WM_APP_PANE_FRAME and shut the pacer down.'
+}
+$TeardownBody = Remove-CppComments (Get-FunctionBody (Read-SourceText 'src\app\quicksift_application.cpp') 'void QuickSiftApplicationImpl::StopAllWorkersForTeardown(')
+if (-not $TeardownBody.Contains('paneFramePacer_.Shutdown()')) { throw 'StopAllWorkersForTeardown must join the pane frame pacer.' }
+$PacerText = Remove-CppComments (Read-SourceText 'src\ui\framework\frame_pacer.h')
+foreach ($Token in @('CREATE_WAITABLE_TIMER_HIGH_RESOLUTION', 'gate_.TryPost()', 'WaitForMultipleObjects(', 'thread_.join()')) {
+    if (-not $PacerText.Contains($Token)) { throw "frame_pacer.h is missing: $Token" }
+}
+if ([regex]::IsMatch($PacerText, '\bSleep\s*\(|\bYieldProcessor\b|while\s*\(\s*true\s*\)|DwmFlush\s*\(')) {
+    throw 'The frame pacer must block on its timer (no sleep/spin/DwmFlush loop).'
+}
+if ([regex]::IsMatch((Get-PaneBody 'void QuickSiftApplicationImpl::RecordPaneScrollFrame('), 'QS_LOG|std::wstring|std::to_wstring|emplace_back|push_back')) {
+    throw 'RecordPaneScrollFrame runs every frame: no logging or allocation.'
+}
+$StatsBody = Get-PaneBody 'void QuickSiftApplicationImpl::MaybeLogPaneScrollStats('
+if (-not $StatsBody.Contains('pane_motion::StatsDue(') -or -not $StatsBody.Contains('kPaneScrollStatsLogIntervalMs')) {
+    throw 'pane_scroll_stats must be rate-limited through StatsDue.'
+}
+if (-not $ControlsPaintText.Contains('L"pane_scroll_stats"')) { throw 'The pane_scroll_stats log key is missing.' }
+if (-not (Get-PaneBody 'void QuickSiftApplicationImpl::ApplyPaneScrollFrame(').Contains('RecordPaneScrollFrame(')) {
+    throw 'Every applied scroll frame must be recorded for pane_scroll_stats.'
+}
 
 # 0.9.5.0 round 19: app-owned worker threads (ratings, batch, search, deferred startup)
 # carry a shutdown token, wake the UI only through PostFromWorker, and are all joined by

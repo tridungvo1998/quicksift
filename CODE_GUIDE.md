@@ -775,7 +775,7 @@ These conventions were added in 0.9.5.0 rounds 19 and 20. Both `scripts/verify-s
 - **Build failure help (round 20)** as in §4.1. Each build script dot-sources `build-failure-help.ps1` and has a trap that calls `Write-QuickSiftFailure` and exits 1. The `.cmd` wrappers keep `%ERRORLEVEL%` and explain a missing PowerShell (exit 9009).
 - **Layout constants.** The left-pane section layouts, the status bar, `OnGetMinMaxInfo` and the document-window chrome take DIPs from `ui_layout_constants.h`.
 - **Sidebar paint (0.9.6.0 lag fix).** Both verifiers enforce these rules for the left pane:
-  - `ScrollPaneBy` only updates the clamped smooth-scroll model and stores its whole-pixel offset. It then calls `RequestPaneScrollFrame` through `BeginPaneScrollMotion`. Child moves and the one compose run at most once per `kPaneScrollFrameMs` (`core::pane::GateScrollApply`): at once when a frame has passed, otherwise from the `ID_TIMER_PANE_SCROLL_FRAME` flush. That same timer steps a running glide and stops once it settles.
+  - `ScrollPaneBy` only updates the clamped smooth-scroll model and stores its whole-pixel offset. It then calls `RequestPaneScrollFrame` through `BeginPaneScrollMotion`. Child moves and the one compose run at most once per `kPaneScrollFrameMs` (`core::pane::GateScrollApply`): at once when a frame has passed, otherwise from the next frame of `ArmPaneScrollFrame` (the `FramePacer`, or the `ID_TIMER_PANE_SCROLL_FRAME` fallback). The same frame source steps a running glide and stops once it settles.
   - `ComposePaneAfterScroll` invalidates only the viewport plus the scrollbar gutter (`core::pane::ScrollRepaintRect`) and the shown children. It never touches the tabs or the z-order and never calls `RedrawActiveFlyoutContents`, which stays for layout and tab switches.
   - `RepositionPaneScroll` repaints under a moved child only where it could have drawn (`core::pane::PaintConfinedToViewport`). A child clipped to, or fully inside, the viewport never invalidates the main window.
   - `LayoutLeftPaneAnimationFrame` re-raises content and repaints the tabs only when `PlaceLeftPaneBackdrop` reports a restack or show.
@@ -795,13 +795,46 @@ These conventions were added in 0.9.5.0 rounds 19 and 20. Both `scripts/verify-s
     - A caller that already owns a buffer passes no parent surface. The pane frost buffer is the case today.
   - **Smooth scroll:**
     - `ScrollPaneBy` goes through `core::pane::SmoothScrollBy` / `ScrollDirectBy`. Those clamp with `ScrollBy`. `BeginPaneScrollMotion` then hands the move to `RequestPaneScrollFrame`. None of these three functions moves or repaints controls itself.
-    - `OnPaneScrollFrameTimer` steps the glide (`StepPaneSmoothScroll` → `core::pane::StepSmoothScroll` with the named `kPaneSmoothScroll*` constants). It re-arms `ID_TIMER_PANE_SCROLL_FRAME` at `kPaneScrollFrameMs` while the glide moves and kills the timer once settled. It also stops the glide when the section changed or the pane closed.
+    - `OnPaneScrollFrameTimer` steps the glide (`StepPaneSmoothScroll` → `core::pane::StepSmoothScroll` with the named `kPaneSmoothScroll*` constants). It re-arms the frame source through `ArmPaneScrollFrame(kPaneScrollFrameMs)` while the glide moves and calls `DisarmPaneScrollFrame()` once settled (see the pane motion rules below). It also stops the glide when the section changed or the pane closed.
     - `PaneSmoothScrollEnabled` follows `CurrentVisualEffects().Animate()`. Reduced motion makes scrolling instant.
     - `HandlePaneWheel` sends precise deltas (`core::pane::IsPreciseWheel`) through `PaneScrollMotion::Direct`.
     - `SetActiveFlyout` calls `StopPaneSmoothScroll`.
     - `RepositionPaneScroll` keeps a running glide inside the clamps with `ClampSmooth`.
     - The pane never uses `ScrollWindowEx`, because every child paints a frost slice that depends on its position, so blitted pixels would be wrong.
     - `core/smooth_scroll_policy.h` stays portable and allocation-free.
+- **Left pane motion: spring-out, tab switch and scroll pacing (0.9.6.0).** The policy is in `core/left_pane_motion_policy.h` (portable, allocation-free, tested by `left_pane_motion_checks`). The constants are in `ui_layout_metrics.h`. Both verifiers enforce these rules:
+  - **Reveal is geometric.**
+    - `LeftPaneShouldShowContent` returns `ContentFitsPane(LeftPaneRect, LeftPaneContentRect)`. Children are laid out at the open rect, so they may be visible only while the eased backdrop covers them.
+    - There are no blend thresholds: `kLeftPaneContentRevealBlend` and `kLeftPaneContentHideBlend` are banned.
+  - **Backdrop moves repaint what they uncover.**
+    - `PlaceLeftPaneBackdrop` moves with `SWP_NOREDRAW`. It then calls `InvalidateLeftPaneExposure(old, new, radius)`, which uses `ExposedByMove`: the strips of the old rect outside the new one, plus the corner squares, inflated by `kLeftPaneEdgeRepaintMarginDip`.
+    - A hide passes an empty new rect.
+    - `InvalidateBelowLeftPaneBackdrop` repaints the parent (`RDW_NOERASE`, no `RDW_ALLCHILDREN`) and the GDI siblings below the backdrop.
+    - The D2D canvas is never repainted per tick. It only sets `leftPaneCanvasExposed_`. `LayoutLeftPaneAnimationFrame` repaints it once when the blend settles at 0 or 1.
+    - Each animation frame then calls `UpdateWindow` on the backdrop and on the main window, so the moved edge is composed in the same step.
+  - **Animation cadence.**
+    - USER timers fire on the 15.625 ms tick, and the repo never calls `timeBeginPeriod`. A request of 16 ms fires every 31.25 ms.
+    - `UpdateAnimationCadence` requests `tokens::kAnimationTimerRequestMs` (10 ms, which fires every tick). Animations are time-based, so only the frame count changes.
+  - **Tab hover intent.**
+    - `UpdateAutoHideFromCursor` switches only on `DecideTabHover(...) == TabHoverDecision::Switch`. That is when the pointer moved at most `kLeftPaneTabHoverStillDip` since the last poll or stayed `kLeftPaneTabHoverDwellMs` on the tab.
+    - `SetActiveFlyout` polls at `kLeftPaneOpenHoverPollMs` while the pane is open and at `kAutoHidePollMs` otherwise.
+    - The tab statics never get clicks; keyboard and menu commands still switch at once.
+  - **A switch repaints only what changed.**
+    - `LayoutControls` calls `CapturePanePaintedRects()` before hiding or placing children. `ApplyPaneScroll` no longer invalidates under natural rects. `RepositionPaneScroll(true)` repaints under a moved child only where it was painted before the layout (`panePaintedBeforeLayout_`).
+    - Section layouts and `PlacePaneChild` never paint: no `SetWindowTextW`, `UpdateWindow`, `RDW_UPDATENOW` or `UpdateLanguageSelectorButton`. Nothing may draw a child at its unscrolled rect before `ApplyPaneScroll`.
+    - `PlacePaneChild` skips `SetWindowRgn` for an unchanged `RegionShape` (`paneRegionShapes_`). Any other region write (the scroll clip and its restore) calls `ForgetPaneRegion`.
+    - `RedrawActiveFlyoutContents(allTabs)` repaints tabs per `TabNeedsRepaint`. `allTabs` is set when the tabs were shown, moved or resized in this layout, after a close, and for theme or language redraws.
+  - **Scroll frame pacing.**
+    - `ArmPaneScrollFrame` starts `ui::framework::FramePacer` (`frame_pacer.h`) at `FramePeriodUs(refresh, kPaneFrameMinHz, kPaneFrameMaxHz)`. The refresh rate comes from `DwmGetCompositionTimingInfo`.
+    - The pacer is one thread blocked in `WaitForMultipleObjects` on a `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer and a wake event. It never sleeps, spins or calls `timeBeginPeriod`. It posts `WM_APP_PANE_FRAME` through a `FrameGate`, which allows one message in flight.
+    - `OnPaneFrameMessage` calls `Consumed()` first, then runs `OnPaneScrollFrameTimer`.
+    - If the pacer is unavailable or failed, the fallback is `SetTimer(ID_TIMER_PANE_SCROLL_FRAME)` clamped to `kPaneScrollTimerRequestMs`. `DisarmPaneScrollFrame` stops both.
+    - `StopAllWorkersForTeardown` and `WM_DESTROY` call `paneFramePacer_.Shutdown()`, which joins the thread.
+    - Children that stay hidden outside the viewport are culled before any window query.
+  - **Timing logs (INFO, category `Pane`).**
+    - `pane_tab_switch` comes from `LogPaneTabSwitch`, at most once per `kPaneTabSwitchLogIntervalMs`. It carries the `SwitchWork` counters.
+    - `pane_scroll_stats` comes from `MaybeLogPaneScrollStats`, through `StatsDue` and `kPaneScrollStatsLogIntervalMs`.
+    - `RecordPaneScrollFrame` runs every frame and only adds to `FrameStats`: no logging and no allocation.
 
 ### Thumbnail viewport priority (2026-08-16)
 

@@ -1,6 +1,7 @@
 // OWNER: Compiled QuickSiftApplication feature module.
 #include "app/quicksift_application_internal.h"
 #include "core/pane_scroll_policy.h"
+#include "core/left_pane_motion_policy.h"
 #include "ui/ui_layout_constants.h"
 
 namespace quicksift::app {
@@ -9,6 +10,26 @@ namespace {
 // Milliseconds since `start` on the steady clock ([Pane] timing).
 [[nodiscard]] double PaneMsSince(std::chrono::steady_clock::time_point start) noexcept {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+[[nodiscard]] quicksift::core::pane::Rect ToPaneRect(const RECT& rect) noexcept {
+    return { static_cast<int>(rect.left), static_cast<int>(rect.top),
+        static_cast<int>(rect.right), static_cast<int>(rect.bottom) };
+}
+
+[[nodiscard]] RECT ToWinRect(const quicksift::core::pane::Rect& rect) noexcept {
+    return RECT{ rect.left, rect.top, rect.right, rect.bottom };
+}
+
+[[nodiscard]] RECT WindowRectInParent(HWND window, HWND parent) noexcept {
+    RECT rect{};
+    if (!window || !GetWindowRect(window, &rect)) return RECT{};
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rect), 2);
+    return rect;
+}
+
+[[nodiscard]] std::int64_t SteadyMs(std::chrono::steady_clock::time_point at) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
 }
 } // namespace
 
@@ -218,7 +239,7 @@ namespace {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         UpdateModeButtons();
         UpdateHistoryButtons();
-        StartUiTimer(ID_TIMER_AUTOHIDE, 60, L"auto-hide");
+        StartUiTimer(ID_TIMER_AUTOHIDE, kAutoHidePollMs, L"auto-hide");
         return 0;
     }
 
@@ -567,10 +588,21 @@ namespace {
             if (GetCapture() == libraryList_) ReleaseCapture();
         }
         const bool opening = activeFlyout_ == FlyoutPanel::None && panel != FlyoutPanel::None;
+        const bool closing = activeFlyout_ != FlyoutPanel::None && panel == FlyoutPanel::None;
+        const FlyoutPanel previous = activeFlyout_;
         if (panel != FlyoutPanel::None) lastFlyoutSection_ = panel;
         paneWheel_ = {}; // wheel remainder belongs to the previous section
         StopPaneSmoothScroll(); // an ease belongs to the previous section: stop where it is
+        paneWork_.Reset();
         activeFlyout_ = panel;
+        // Tab hover is polled (ID_TIMER_AUTOHIDE): below one system tick while the pane
+        // is open (a hovered tab reacts within ~16 ms instead of up to ~62 ms), the
+        // idle cadence once it closes. A fresh open starts a fresh hover intent.
+        if ((opening || closing) && hwnd_) {
+            SetTimer(hwnd_, ID_TIMER_AUTOHIDE, opening ? kLeftPaneOpenHoverPollMs : kAutoHidePollMs, nullptr);
+            paneTabHover_ = {};
+        }
+        if (closing) paneComposedFlyout_ = FlyoutPanel::None; // the next open repaints every tab
         lastFlyoutHover_ = std::chrono::steady_clock::now();
         // Opening: refresh the frost from the canvas under the pane (next canvas frame).
         if (opening) MarkLeftPaneFrostDirty();
@@ -596,7 +628,9 @@ namespace {
             LogPaneTiming(opening ? L"pane_open" : L"pane_section_switch", panel,
                 opening ? !paneEverOpened_ : firstReveal, layoutMs, revealedNow ? &paneLayoutTiming_ : nullptr);
             if (opening) paneEverOpened_ = true;
+            if (!opening && revealedNow) LogPaneTabSwitch(previous, panel, layoutMs);
         }
+        paneTabHoverWaitMs_ = 0.0;
         // Tabs are invalidated inside RedrawActiveFlyoutContents / LayoutControls.
         // Do not parent-erase or UPDATENOW tabs again here (that flashed the canvas).
     }
@@ -604,12 +638,40 @@ namespace {
 
 
     bool QuickSiftApplicationImpl::LeftPaneShouldShowContent() const noexcept {
-        if (activeFlyout_ == FlyoutPanel::None) return false;
-        const float blend = std::clamp(leftPaneOpenBlend_, 0.0f, 1.0f);
-        // Hysteresis: once revealed for an open session, keep children shown until the
-        // pane is closing past the hide blend. Avoids per-frame ShowWindow flicker.
-        if (leftPaneContentVisible_) return blend >= kLeftPaneContentHideBlend;
-        return blend >= kLeftPaneContentRevealBlend;
+        if (activeFlyout_ == FlyoutPanel::None || !hwnd_) return false;
+        // Children are laid out at the OPEN geometry: show them only while the animated
+        // backdrop covers that whole content rect (core::pane_motion::ContentFitsPane).
+        // The old blend thresholds (0.82 reveal / 0.68 hide, linear) let them overhang
+        // the moving right edge by up to ~9 % / ~24 % of the pane width. Geometric and
+        // monotonic in the blend, so no hysteresis is needed and nothing thrashes.
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        const RECT pane = LeftPaneRect(client.right, client.bottom);
+        const RECT content = LeftPaneContentRect(client.right, client.bottom);
+        return quicksift::core::pane_motion::ContentFitsPane(ToPaneRect(pane), ToPaneRect(content));
+    }
+
+    void QuickSiftApplicationImpl::LogPaneTabSwitch(FlyoutPanel from, FlyoutPanel to, double ms) {
+        // [Pane] pane_tab_switch (INFO, at most once per kPaneTabSwitchLogIntervalMs):
+        // hover-intent wait, layout + compose duration and the work it did.
+        namespace timing = quicksift::core::pane_timing;
+        const auto now = std::chrono::steady_clock::now();
+        if (paneTabSwitchEverLogged_ &&
+            now - paneTabSwitchLoggedAt_ < std::chrono::milliseconds(kPaneTabSwitchLogIntervalMs)) return;
+        paneTabSwitchEverLogged_ = true;
+        paneTabSwitchLoggedAt_ = now;
+        QS_LOG_EVENT(quicksift::diagnostics::Level::Info, L"Pane", L"pane_tab_switch",
+            {L"from", std::to_wstring(static_cast<int>(from))},
+            {L"to", std::to_wstring(static_cast<int>(to))},
+            {L"ms", timing::Recorder::FormatMs(ms)},
+            {L"hover_wait_ms", timing::Recorder::FormatMs(paneTabHoverWaitMs_)},
+            {L"placed", std::to_wstring(paneWork_.placed)},
+            {L"regions_set", std::to_wstring(paneWork_.regionsSet)},
+            {L"regions_reused", std::to_wstring(paneWork_.regionsReused)},
+            {L"parent_invalidations", std::to_wstring(paneWork_.parentInvalidations)},
+            {L"sync_paints", std::to_wstring(paneWork_.syncPaints)},
+            {L"tabs_repainted", std::to_wstring(paneWork_.tabsRepainted)},
+            {L"segments", paneLayoutTiming_.Format()});
     }
 
     int QuickSiftApplicationImpl::LeftPaneBackdropRadiusDip() const noexcept {
@@ -624,10 +686,14 @@ namespace {
         if (!flyoutBackdrop_) return false;
         if (!show || IsRectEmpty(&pane)) {
             if (IsWindowVisible(flyoutBackdrop_)) {
+                const RECT old = WindowRectInParent(flyoutBackdrop_, hwnd_);
                 SetWindowPos(flyoutBackdrop_, nullptr, 0, 0, 0, 0,
                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                     SWP_NOACTIVATE | SWP_NOREDRAW);
+                // SWP_NOREDRAW hides expose nothing: repaint what the backdrop covered.
+                InvalidateLeftPaneExposure(old, RECT{}, 0);
             }
+            leftPaneBackdropLastRect_ = RECT{};
             leftPaneBackdropLastW_ = -1;
             leftPaneBackdropLastH_ = -1;
             leftPaneBackdropLastRadiusDip_ = -1;
@@ -646,6 +712,8 @@ namespace {
         // Geometry/z-order only; paint is a single invalidate (no ShowWindow thrash).
         HWND insertAfter = LeftPaneBackdropInsertAfter();
         const bool wasVisible = IsWindowVisible(flyoutBackdrop_) != FALSE;
+        const RECT oldRect = wasVisible ? WindowRectInParent(flyoutBackdrop_, hwnd_) : RECT{};
+        const int oldRadiusDip = leftPaneBackdropLastRadiusDip_;
         UINT posFlags = SWP_NOACTIVATE | SWP_NOREDRAW;
         if (!insertAfter) posFlags |= SWP_NOZORDER;
         if (!wasVisible) posFlags |= SWP_SHOWWINDOW;
@@ -659,6 +727,14 @@ namespace {
             leftPaneBackdropLastH_ = paneH;
             leftPaneBackdropLastRadiusDip_ = radiusDip;
         }
+        // What the move/resize/reshape uncovered (old rect minus new rect, plus the new
+        // rounded corners) is repainted underneath: SWP_NOREDRAW invalidates none of it,
+        // which left stale backdrop pixels at the moving edges and corners.
+        if (wasVisible) {
+            const int cornerDip = std::max(radiusDip, std::max(0, oldRadiusDip));
+            InvalidateLeftPaneExposure(oldRect, pane, DipToPx(cornerDip));
+        }
+        leftPaneBackdropLastRect_ = pane;
         // One invalidate per place; DrawFlyoutBackdrop double-buffers opaque frost.
         // No RDW_UPDATENOW / RDW_ERASE here — caller composes once per frame.
         RedrawWindow(flyoutBackdrop_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
@@ -735,7 +811,11 @@ namespace {
         auto hideQuiet = [&](HWND window, int id) {
             if (!window || !IsWindowVisible(window)) return;
             if (keep != FlyoutPanel::None && LeftPaneWindowBelongsTo(window, id, keep)) return;
-            InvalidateUnderHiddenPaneChild(window);
+            // Only what it could have painted (viewport-confined once scrolled/clipped);
+            // the whole rect of a clipped child reached the status bar and canvas.
+            const RECT painted = IsPaneScrollableChild(window) ? PanePaintedRect(window) :
+                WindowRectInParent(window, hwnd_);
+            InvalidateUnderHiddenPaneChild(window, &painted);
             const auto clipped = std::find(paneClippedChildren_.begin(), paneClippedChildren_.end(), window);
             if (clipped != paneClippedChildren_.end()) paneClippedChildren_.erase(clipped);
             SetWindowPos(window, nullptr, 0, 0, 0, 0,
@@ -784,7 +864,88 @@ namespace {
         }
         RECT inside{};
         if (IntersectRect(&inside, &rc, &pane) && EqualRect(&inside, &rc)) return; // backdrop recomposes it
+        ++paneWork_.parentInvalidations;
         RedrawWindow(hwnd_, &rc, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+
+    RECT QuickSiftApplicationImpl::PanePaintedRect(HWND window) const {
+        // A shown scrollable child is always clipped to the viewport or fully inside it
+        // after RepositionPaneScroll, so it never painted outside the viewport.
+        RECT rect = WindowRectInParent(window, hwnd_);
+        if (IsRectEmpty(&rect) || IsRectEmpty(&paneViewport_)) return rect;
+        const bool clipped = std::find(paneClippedChildren_.begin(), paneClippedChildren_.end(), window) !=
+            paneClippedChildren_.end();
+        if (quicksift::core::pane::PaintConfinedToViewport(static_cast<int>(rect.top), static_cast<int>(rect.bottom),
+                static_cast<int>(paneViewport_.top), static_cast<int>(paneViewport_.bottom), clipped)) {
+            RECT confined{};
+            const RECT viewport = paneViewport_;
+            if (!IntersectRect(&confined, &rect, &viewport)) confined = RECT{};
+            return confined;
+        }
+        return rect;
+    }
+
+    void QuickSiftApplicationImpl::CapturePanePaintedRects() {
+        panePaintedBeforeLayout_.clear(); // capacity is kept: no allocation after the first pass
+        if (!hwnd_) return;
+        for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(child) || !IsPaneScrollableChild(child)) continue;
+            panePaintedBeforeLayout_.emplace_back(child, PanePaintedRect(child));
+        }
+    }
+
+    void QuickSiftApplicationImpl::InvalidateLeftPaneExposure(const RECT& oldRect, const RECT& newRect, int cornerPx) {
+        const quicksift::core::pane_motion::Exposure exposure = quicksift::core::pane_motion::ExposedByMove(
+            ToPaneRect(oldRect), ToPaneRect(newRect),
+            cornerPx, DipToPx(kLeftPaneEdgeRepaintMarginDip));
+        for (int i = 0; i < exposure.count; ++i)
+            InvalidateBelowLeftPaneBackdrop(ToWinRect(exposure.rects[static_cast<std::size_t>(i)]));
+    }
+
+    void QuickSiftApplicationImpl::InvalidateBelowLeftPaneBackdrop(const RECT& rect) {
+        if (!hwnd_ || IsRectEmpty(&rect)) return;
+        ++paneWork_.parentInvalidations;
+        // The main window (WS_CLIPCHILDREN): margins and title/status gaps only.
+        RedrawWindow(hwnd_, &rect, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+        // GDI siblings the backdrop covered (z-order below it: the search field). The
+        // canvas is a flip-model swap chain that renders under the pane too (the frost
+        // reads it back), so DWM shows its last frame there; a D2D frame per animation
+        // tick under the pane used to flicker. It gets one frame once the motion ends.
+        for (HWND child = flyoutBackdrop_ ? GetWindow(flyoutBackdrop_, GW_HWNDNEXT) : nullptr; child;
+             child = GetWindow(child, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(child)) continue;
+            const RECT bounds = WindowRectInParent(child, hwnd_);
+            RECT hit{};
+            if (!IntersectRect(&hit, &bounds, &rect)) continue;
+            if (child == canvas_) {
+                leftPaneCanvasExposed_ = true;
+                continue;
+            }
+            OffsetRect(&hit, -bounds.left, -bounds.top);
+            RedrawWindow(child, &hit, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+        }
+    }
+
+    bool QuickSiftApplicationImpl::PaneRegionCached(HWND child,
+        const quicksift::core::pane_motion::RegionShape& shape) const {
+        for (const auto& [window, cached] : paneRegionShapes_) {
+            if (window == child) return cached == shape;
+        }
+        return false;
+    }
+
+    void QuickSiftApplicationImpl::RememberPaneRegion(HWND child,
+        const quicksift::core::pane_motion::RegionShape& shape) {
+        for (auto& [window, cached] : paneRegionShapes_) {
+            if (window == child) { cached = shape; return; }
+        }
+        paneRegionShapes_.emplace_back(child, shape);
+    }
+
+    void QuickSiftApplicationImpl::ForgetPaneRegion(HWND child) {
+        for (auto& [window, cached] : paneRegionShapes_) {
+            if (window == child) { cached = {}; return; }
+        }
     }
 
     void QuickSiftApplicationImpl::ApplyPaneScroll(const RECT& viewport) {
@@ -798,9 +959,12 @@ namespace {
             RECT rc{};
             GetWindowRect(child, &rc);
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rc), 2);
-            // Anything placed (and possibly painted) outside the viewport at its
-            // natural position: repaint whatever lies under that part.
-            if (rc.bottom > viewport.bottom || rc.top < viewport.top) InvalidateUnderHiddenPaneChild(child);
+            // No repaint for the natural rect: PlacePaneChild moved it there with
+            // SWP_NOREDRAW in this same pass, so nothing was ever painted there. The old
+            // invalidation (RDW_ERASE | RDW_ALLCHILDREN on the main window) repainted the
+            // canvas and status bar on every switch to a section taller than the
+            // viewport (Settings). RepositionPaneScroll(true) repaints only where the
+            // child really was before this pass (panePaintedBeforeLayout_).
             paneNaturalRects_.emplace_back(child, rc);
             contentBottom = std::max(contentBottom, static_cast<int>(rc.bottom));
         }
@@ -809,10 +973,10 @@ namespace {
         // Content change (relocalized captions, wrapped sections, resize): keep the
         // offset but re-clamp it; RepositionPaneScroll clamps.
         (void)previousContent;
-        RepositionPaneScroll();
+        RepositionPaneScroll(/*afterLayout=*/true);
     }
 
-    void QuickSiftApplicationImpl::RepositionPaneScroll() {
+    void QuickSiftApplicationImpl::RepositionPaneScroll(bool afterLayout) {
         // The ONE place pane children are moved for scrolling: every child goes to
         // ScrolledTop(natural, clamped offset). Moves are batched in a single
         // DeferWindowPos (SWP_NOREDRAW; the caller composes once afterwards).
@@ -824,10 +988,8 @@ namespace {
         const bool easing = paneSmooth_.animating && activeFlyout_ != FlyoutPanel::None &&
             activeFlyout_ == paneScrollPendingPanel_;
         if (!easing) paneSmooth_.animating = false;
-        if (paneScrollFlushArmed_ && !easing) {
-            if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
-            paneScrollFlushArmed_ = false;
-        }
+        if (paneScrollFlushArmed_ && !easing) DisarmPaneScrollFrame();
+        paneScrollFrameMoved_ = 0;
         const auto index = static_cast<std::size_t>(activeFlyout_);
         if (index >= paneScrollOffset_.size()) return;
         const int viewTop = static_cast<int>(paneViewport_.top);
@@ -856,9 +1018,12 @@ namespace {
             const int left = static_cast<int>(natural.left);
             const int top = pane::ScrolledTop(static_cast<int>(natural.top), offset);
             const auto visibility = pane::Classify(top, top + h, viewTop, viewBottom);
+            const bool shown = IsWindowVisible(child) != FALSE;
+            // Culling: a child that stays outside the viewport and is already hidden
+            // costs nothing per frame (no window query, no move).
+            if (visibility == pane::Visibility::Hidden && !shown) continue;
             const auto clipped = std::find(paneClippedChildren_.begin(), paneClippedChildren_.end(), child);
             const bool wasClipped = clipped != paneClippedChildren_.end();
-            const bool shown = IsWindowVisible(child) != FALSE;
             RECT current{};
             GetWindowRect(child, &current);
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&current), 2);
@@ -871,14 +1036,22 @@ namespace {
             // margin / status bar, RDW_ERASE | RDW_ALLCHILDREN) for every child
             // straddling a viewport edge on every wheel tick (0.9.6.0 sidebar lag fix).
             RECT painted = current;
-            if (pane::PaintConfinedToViewport(static_cast<int>(current.top), static_cast<int>(current.bottom),
+            if (afterLayout) {
+                // Just placed at its natural rect with SWP_NOREDRAW (never painted there):
+                // only where it was before this layout pass can hold its pixels.
+                painted = RECT{};
+                for (const auto& [before, rect] : panePaintedBeforeLayout_) {
+                    if (before == child) { painted = rect; break; }
+                }
+            } else if (pane::PaintConfinedToViewport(static_cast<int>(current.top), static_cast<int>(current.bottom),
                     viewTop, viewBottom, wasClipped)) {
                 const RECT viewport = paneViewport_;
                 if (!IntersectRect(&painted, &current, &viewport)) painted = RECT{};
             }
             if (visibility == pane::Visibility::Hidden) {
-                if (!shown) continue;
-                if (current.left != left || current.top != top) InvalidateUnderHiddenPaneChild(child, &painted); // old pixels
+                if ((current.left != left || current.top != top || afterLayout) && !IsRectEmpty(&painted))
+                    InvalidateUnderHiddenPaneChild(child, &painted); // old pixels
+                ++paneScrollFrameMoved_;
                 if (GetFocus() != child) {
                     move(child, left, top, SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
                 } else {
@@ -888,13 +1061,15 @@ namespace {
                     if (HRGN region = CreateRectRgn(0, 0, 0, 0)) {
                         if (!SetWindowRgn(child, region, FALSE)) DeleteObject(region);
                     }
+                    ForgetPaneRegion(child); // its shape region is gone until restored
                     if (!wasClipped) paneClippedChildren_.push_back(child);
                 }
                 continue;
             }
             if (needsMove) {
-                if (shown) InvalidateUnderHiddenPaneChild(child, &painted);
+                if (shown && !IsRectEmpty(&painted)) InvalidateUnderHiddenPaneChild(child, &painted);
                 move(child, left, top, kMoveFlags);
+                ++paneScrollFrameMoved_;
             }
             if (visibility == pane::Visibility::Partial) {
                 // Clip to the pane viewport so nothing paints over the status bar,
@@ -904,9 +1079,11 @@ namespace {
                 if (HRGN region = CreateRectRgn(0, clipTop, w, clipBottom)) {
                     if (!SetWindowRgn(child, region, FALSE)) DeleteObject(region);
                 }
+                ForgetPaneRegion(child); // clip region replaced its shape region
                 if (!wasClipped) paneClippedChildren_.push_back(child);
             } else if (wasClipped) {
                 paneClippedChildren_.erase(clipped);
+                ForgetPaneRegion(child); // restored below; the next PlacePaneChild re-keys it
                 if (child == libraryList_ || child == exif_) {
                     uiFramework_.ApplyRoundedControlRegion(child, w, h, DipToPx(kLeftPaneContentRadiusDip), false);
                 } else if (child == languageSelector_) {
@@ -1005,10 +1182,7 @@ namespace {
         // trailing flush and the ease share it; an armed flush keeps its shorter
         // delay and OnPaneScrollFrameTimer re-arms at the frame period or stops it).
         if (!paneSmooth_.animating) return;
-        if (!paneScrollFlushArmed_ && hwnd_ &&
-            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(kPaneScrollFrameMs), nullptr) != 0) {
-            paneScrollFlushArmed_ = true;
-        }
+        if (!paneScrollFlushArmed_) ArmPaneScrollFrame(kPaneScrollFrameMs);
         if (!paneScrollFlushArmed_) {
             // No timer: never strand the content mid-way; land on the target now.
             pane::SettleAt(paneSmooth_, paneSmooth_.target);
@@ -1047,11 +1221,48 @@ namespace {
         }
         paneScrollApplyPending_ = true;
         paneScrollPendingPanel_ = activeFlyout_;
-        if (!paneScrollFlushArmed_ &&
-            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(decision.delayMs), nullptr) != 0) {
-            paneScrollFlushArmed_ = true;
+        if (!paneScrollFlushArmed_) ArmPaneScrollFrame(static_cast<unsigned>(decision.delayMs));
+        if (!paneScrollFlushArmed_) ApplyPaneScrollFrame(); // no frame source: never strand the offset
+    }
+
+    void QuickSiftApplicationImpl::ArmPaneScrollFrame(unsigned delayMs) {
+        // Frame source for the glide and the trailing flush. The pacer posts
+        // WM_APP_PANE_FRAME at the display rate from a high-resolution waitable timer
+        // (posted messages are not starved by paints and never quantized to the
+        // 15.625 ms tick); WM_TIMER is the fallback, requested below one tick.
+        if (!hwnd_) return;
+        if (!paneFramePacer_.Unavailable() && !paneFramePacer_.Failed()) {
+            int refreshHz = 0;
+            DWM_TIMING_INFO timing{};
+            timing.cbSize = sizeof(timing);
+            if (!paneFramePacer_.Active() && SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+                timing.rateRefresh.uiDenominator != 0) {
+                refreshHz = static_cast<int>((timing.rateRefresh.uiNumerator + timing.rateRefresh.uiDenominator / 2) /
+                    timing.rateRefresh.uiDenominator);
+            }
+            if (paneFramePacer_.Active() || paneFramePacer_.Start(hwnd_, WM_APP_PANE_FRAME,
+                    quicksift::core::pane_motion::FramePeriodUs(refreshHz, kPaneFrameMinHz, kPaneFrameMaxHz))) {
+                paneScrollFlushArmed_ = true;
+                return;
+            }
         }
-        if (!paneScrollFlushArmed_) ApplyPaneScrollFrame(); // no timer: never strand the offset
+        const UINT request = static_cast<UINT>(std::clamp(delayMs, static_cast<unsigned>(USER_TIMER_MINIMUM),
+            kPaneScrollTimerRequestMs));
+        if (SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, request, nullptr) != 0) paneScrollFlushArmed_ = true;
+    }
+
+    void QuickSiftApplicationImpl::DisarmPaneScrollFrame() {
+        paneFramePacer_.Stop();
+        if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
+        paneScrollFlushArmed_ = false;
+    }
+
+    void QuickSiftApplicationImpl::OnPaneFrameMessage() {
+        // First: let the worker post the next frame (one in flight).
+        paneFramePacer_.Consumed();
+        // A frame posted just before Stop() (settled, tab switch, shutdown) is moot.
+        if (!paneFramePacer_.Active() || !paneScrollFlushArmed_) return;
+        OnPaneScrollFrameTimer();
     }
 
     void QuickSiftApplicationImpl::OnPaneScrollFrameTimer() {
@@ -1075,14 +1286,15 @@ namespace {
             }
         }
         if (apply) ApplyPaneScrollFrame();
-        if (paneSmooth_.animating && current && hwnd_ &&
-            SetTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME, static_cast<UINT>(kPaneScrollFrameMs), nullptr) != 0) {
-            paneScrollFlushArmed_ = true;
-            return;
+        if (paneSmooth_.animating && current && hwnd_) {
+            // Keep the frame source running (the pacer keeps posting; the fallback
+            // timer is re-requested at kPaneScrollFrameMs, capped below one tick).
+            if (!paneFramePacer_.Active()) paneScrollFlushArmed_ = false;
+            ArmPaneScrollFrame(kPaneScrollFrameMs);
+            if (paneScrollFlushArmed_) return;
         }
-        // Settled (or nothing left to do): the frame timer stops.
-        if (hwnd_) KillTimer(hwnd_, ID_TIMER_PANE_SCROLL_FRAME);
-        paneScrollFlushArmed_ = false;
+        // Settled (or nothing left to do): the frame source stops.
+        DisarmPaneScrollFrame();
         if (paneSmooth_.animating && current && index < paneScrollOffset_.size()) {
             // Could not re-arm: land on the target instead of stopping half-way.
             quicksift::core::pane::SettleAt(paneSmooth_, paneSmooth_.target);
@@ -1091,6 +1303,7 @@ namespace {
                 ApplyPaneScrollFrame();
             }
         }
+        MaybeLogPaneScrollStats(/*settled=*/true);
     }
 
     void QuickSiftApplicationImpl::ApplyPaneScrollFrame() {
@@ -1100,12 +1313,56 @@ namespace {
         RepositionPaneScroll(); // clears the pending flag and the trailing timer
         ComposePaneAfterScroll();
         const double ms = PaneMsSince(start);
+        RecordPaneScrollFrame(start, ms);
         // Slow scroll frames are logged (Info) at most once a second.
         if (ms >= quicksift::core::pane_timing::kSlowPaneMs &&
             start - paneScrollSlowLoggedAt_ >= std::chrono::milliseconds(kPaneScrollSlowLogIntervalMs)) {
             paneScrollSlowLoggedAt_ = start;
             LogPaneTiming(L"pane_scroll_frame", activeFlyout_, false, ms, nullptr);
         }
+        MaybeLogPaneScrollStats(/*settled=*/false);
+    }
+
+    void QuickSiftApplicationImpl::RecordPaneScrollFrame(std::chrono::steady_clock::time_point start, double frameMs) {
+        // Plain accumulation (no allocation per frame). A gap longer than the stall
+        // cap starts a new glide: it is input idle time, not a late frame.
+        double gapMs = -1.0;
+        if (paneScrollHavePrevFrame_) {
+            const double gap = std::chrono::duration<double, std::milli>(start - paneScrollPrevFrame_).count();
+            if (gap <= kPaneSmoothScrollMaxStepMs * 4.0) gapMs = gap;
+        }
+        if (paneScrollStats_.frames == 0) paneScrollStatsStart_ = start;
+        paneScrollStats_.Add(frameMs, gapMs, paneScrollFrameMoved_, paneScrollFramePainted_);
+        paneScrollPrevFrame_ = start;
+        paneScrollHavePrevFrame_ = true;
+    }
+
+    void QuickSiftApplicationImpl::MaybeLogPaneScrollStats(bool settled) {
+        // [Pane] pane_scroll_stats (INFO): per glide - frames, frame cost and the gap
+        // between frames (the delivered frame interval), children moved/painted per
+        // frame and the frame source. Rate-limited to one line per
+        // kPaneScrollStatsLogIntervalMs; an unlogged glide folds into the next line.
+        namespace timing = quicksift::core::pane_timing;
+        const auto now = std::chrono::steady_clock::now();
+        if (!quicksift::core::pane_motion::StatsDue(paneScrollStats_, SteadyMs(now), SteadyMs(paneScrollStatsStart_),
+                SteadyMs(paneScrollStatsLoggedAt_), paneScrollStatsEverLogged_, kPaneScrollStatsLogIntervalMs, settled))
+            return;
+        const auto& stats = paneScrollStats_;
+        const double frames = static_cast<double>(stats.frames);
+        QS_LOG_EVENT(quicksift::diagnostics::Level::Info, L"Pane", L"pane_scroll_stats",
+            {L"section", std::to_wstring(static_cast<int>(activeFlyout_))},
+            {L"frames", std::to_wstring(stats.frames)},
+            {L"frame_ms_mean", timing::Recorder::FormatMs(stats.MeanMs())},
+            {L"frame_ms_max", timing::Recorder::FormatMs(stats.maxMs)},
+            {L"gap_ms_mean", timing::Recorder::FormatMs(stats.MeanGapMs())},
+            {L"gap_ms_max", timing::Recorder::FormatMs(stats.maxGapMs)},
+            {L"moved_per_frame", timing::Recorder::FormatMs(static_cast<double>(stats.moved) / frames)},
+            {L"painted_per_frame", timing::Recorder::FormatMs(static_cast<double>(stats.painted) / frames)},
+            {L"source", paneFramePacer_.Unavailable() || paneFramePacer_.Failed() ? L"timer" : L"pacer"},
+            {L"settled", settled ? L"1" : L"0"});
+        paneScrollStatsEverLogged_ = true;
+        paneScrollStatsLoggedAt_ = now;
+        paneScrollStats_.Reset();
     }
 
     void QuickSiftApplicationImpl::ComposePaneAfterScroll() {
@@ -1137,9 +1394,13 @@ namespace {
         // backdrop first, then the shown children; wheel messages in between only
         // move the offset. No tabs and no z-order changes.
         UpdateWindow(flyoutBackdrop_);
+        paneScrollFramePainted_ = 0;
         for (const auto& [child, natural] : paneNaturalRects_) {
             (void)natural;
-            if (child && IsWindowVisible(child)) UpdateWindow(child);
+            if (child && IsWindowVisible(child)) {
+                UpdateWindow(child);
+                ++paneScrollFramePainted_;
+            }
         }
     }
 
@@ -1232,6 +1493,19 @@ namespace {
         // Move/size/quiet-region the backdrop only — no mid-animation ShowWindow,
         // no SetWindowRgn TRUE, no parent erase under children.
         const bool restacked = PlaceLeftPaneBackdrop(pane, !IsRectEmpty(&pane));
+        // One composed repaint per animation frame, in this message: the backdrop's
+        // newly covered strip (and the parent strips it uncovered) must not wait for a
+        // later WM_PAINT, or DWM can show a frame with stale pixels at the moving
+        // right edge. The backdrop paint is one buffered blit of its cached base.
+        if (flyoutBackdrop_ && IsWindowVisible(flyoutBackdrop_)) UpdateWindow(flyoutBackdrop_);
+        UpdateWindow(hwnd_);
+        // Motion finished: the canvas (flip-model, never repainted per frame) gets one
+        // frame if the backdrop uncovered part of it.
+        const bool settled = leftPaneOpenBlend_ <= 0.0f || leftPaneOpenBlend_ >= 1.0f;
+        if (settled && leftPaneCanvasExposed_) {
+            leftPaneCanvasExposed_ = false;
+            InvalidateCanvas();
+        }
 
         const bool showContent = LeftPaneShouldShowContent();
         // Full child layout only when content visibility flips — children are shown
@@ -1295,9 +1569,21 @@ namespace {
         }
 
         const FlyoutPanel tab = FlyoutTabAtPoint(point, clientW, clientH);
+        // Hover intent (core::pane_motion::DecideTabHover): switch once the pointer is
+        // (nearly) still on a tab or has dwelt on it, so a sweep from Folders down to
+        // Settings no longer lays out and paints every section in between.
+        const auto now = std::chrono::steady_clock::now();
+        const std::int64_t nowMs = SteadyMs(now);
+        const auto decision = quicksift::core::pane_motion::DecideTabHover(paneTabHover_,
+            tab == FlyoutPanel::None ? -1 : static_cast<int>(tab), static_cast<int>(activeFlyout_),
+            static_cast<int>(point.x), static_cast<int>(point.y), nowMs,
+            DipToPx(kLeftPaneTabHoverStillDip), kLeftPaneTabHoverDwellMs);
         if (tab != FlyoutPanel::None) {
-            SetActiveFlyout(tab);
-            lastFlyoutHover_ = std::chrono::steady_clock::now();
+            lastFlyoutHover_ = now;
+            if (decision == quicksift::core::pane_motion::TabHoverDecision::Switch) {
+                paneTabHoverWaitMs_ = static_cast<double>(nowMs - paneTabHover_.since);
+                SetActiveFlyout(tab);
+            }
             return;
         }
 
@@ -1726,7 +2012,7 @@ namespace {
         EndPaint(hwnd, &paint);
     }
 
-    void QuickSiftApplicationImpl::RedrawActiveFlyoutContents() {
+    void QuickSiftApplicationImpl::RedrawActiveFlyoutContents(bool allTabs) {
         if (activeFlyout_ == FlyoutPanel::None || !flyoutBackdrop_ ||
             !IsWindowVisible(flyoutBackdrop_)) return;
 
@@ -1751,7 +2037,23 @@ namespace {
         };
 
         ForEachActiveSectionChild(raiseAndInvalidate);
-        for (HWND tab : flyoutTabs_) raiseAndInvalidate(tab);
+        // Tabs: z-order always; repaint only the ones whose look changed (the old and
+        // new active tab) unless every tab must repaint (shown/moved, theme, language).
+        // Fading tab blends repaint themselves from the animation tick.
+        std::array<bool, std::tuple_size_v<decltype(flyoutTabs_)>> repaintTab{};
+        for (std::size_t i = 0; i < flyoutTabs_.size(); ++i) {
+            HWND tab = flyoutTabs_[i];
+            if (!tab || !IsWindowVisible(tab)) continue;
+            const int panel = static_cast<int>(PanelForFlyoutTabWindow(tab));
+            repaintTab[i] = quicksift::core::pane_motion::TabNeedsRepaint(panel,
+                static_cast<int>(paneComposedFlyout_), static_cast<int>(activeFlyout_), allTabs);
+            SetWindowPos(tab, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+            if (repaintTab[i]) {
+                RedrawWindow(tab, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+                ++paneWork_.tabsRepainted;
+            }
+        }
+        paneComposedFlyout_ = activeFlyout_;
 
         // Synchronous compose of pane chrome only — never parent RDW_ALLCHILDREN
         // (that would force a D2D canvas repaint and flash under the pane).
@@ -1763,6 +2065,7 @@ namespace {
             if (!window || !IsWindowVisible(window)) return;
             const auto paintStart = std::chrono::steady_clock::now();
             UpdateWindow(window);
+            ++paneWork_.syncPaints;
             const double ms = PaneMsSince(paintStart);
             if (ms > slowestPaintMs) {
                 slowestPaintMs = ms;
@@ -1771,7 +2074,9 @@ namespace {
         };
         updateNow(flyoutBackdrop_);
         ForEachActiveSectionChild(updateNow);
-        for (HWND tab : flyoutTabs_) updateNow(tab);
+        for (std::size_t i = 0; i < flyoutTabs_.size(); ++i) {
+            if (repaintTab[i]) updateNow(flyoutTabs_[i]);
+        }
         if (slowestPaintId >= 0) paneLayoutTiming_.Add(L"slowest_paint", slowestPaintMs);
         if (slowestPaintMs >= quicksift::core::pane_timing::kSlowPaneMs) {
             QS_LOG_EVENT(quicksift::diagnostics::Level::Info, L"Pane", L"pane_slow_paint",
@@ -1995,10 +2300,21 @@ namespace {
         UINT f = SWP_NOACTIVATE | SWP_NOREDRAW;
         if (!IsWindowVisible(child)) f |= SWP_SHOWWINDOW;
         SetWindowPos(child, HWND_TOP, x, y, width, height, f);
+        ++paneWork_.placed;
+        // Region cache: SetWindowRgn (a new HRGN + a frame recalculation per child) only
+        // when the shape changed. A scroll clip region forgets the entry (ForgetPaneRegion).
+        const quicksift::core::pane_motion::RegionShape shape{ width, height, radius,
+            region == PaneChildRegion::Antialiased ? 1 : 0 };
+        if (PaneRegionCached(child, shape)) {
+            ++paneWork_.regionsReused;
+            return;
+        }
         if (region == PaneChildRegion::Antialiased)
             uiFramework_.ApplyAntialiasedControlRegion(child, width, height, radius, /*redraw=*/false);
         else
             uiFramework_.ApplyRoundedControlRegion(child, width, height, radius, /*redraw=*/false);
+        RememberPaneRegion(child, shape);
+        ++paneWork_.regionsSet;
     }
 
     void QuickSiftApplicationImpl::LayoutCanvasArea(int width, int height) {
@@ -2034,6 +2350,10 @@ namespace {
                 // Show once (or move if already shown); never bare ShowWindow mid-layout.
                 UINT tabFlags = SWP_NOACTIVATE | SWP_NOREDRAW;
                 if (!IsWindowVisible(flyoutTabs_[i])) tabFlags |= SWP_SHOWWINDOW;
+                // Shown, moved or resized (SWP_NOREDRAW: not repainted): the compose
+                // repaints every tab. Unchanged tabs repaint only if their look changed.
+                const RECT before = WindowRectInParent(flyoutTabs_[i], hwnd_);
+                if ((tabFlags & SWP_SHOWWINDOW) || !EqualRect(&before, &tab)) flyoutTabsChangedThisLayout_ = true;
                 SetWindowPos(flyoutTabs_[i], HWND_TOP, tab.left, tab.top, tabW, tabH, tabFlags);
                 uiFramework_.ApplyRoundedControlRegion(flyoutTabs_[i], tabW, tabH,
                     DipToPx(kSidebarTabRadiusDip), /*redraw=*/false);
@@ -2237,6 +2557,10 @@ namespace {
         };
         LayoutTitleControls(width, /*force=*/false); // skipped when its inputs are unchanged
         mark(L"title");
+        // Where pane children could have painted before this pass (the only places a
+        // re-placement may need to repaint underneath).
+        CapturePanePaintedRects();
+        flyoutTabsChangedThisLayout_ = false;
 
         // Hide every flyout section child EXCEPT the one being laid out (sections share
         // one content rect, so stale WS_VISIBLE children stacked). The kept section is
@@ -2298,8 +2622,10 @@ namespace {
         else paneNaturalRects_.clear();
         mark(L"scroll");
 
-        if (showPaneContent) RedrawActiveFlyoutContents();
-        else if (flyoutBackdrop_ && IsWindowVisible(flyoutBackdrop_)) {
+        if (showPaneContent) {
+            RedrawActiveFlyoutContents(/*allTabs=*/flyoutTabsChangedThisLayout_ ||
+                paneComposedFlyout_ == FlyoutPanel::None);
+        } else if (flyoutBackdrop_ && IsWindowVisible(flyoutBackdrop_)) {
             // Closing / content hidden: one buffered backdrop paint (no erase pass).
             RedrawWindow(flyoutBackdrop_, nullptr, nullptr,
                 RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN | RDW_UPDATENOW);
